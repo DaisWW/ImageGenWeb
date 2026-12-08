@@ -20,6 +20,40 @@ from tests.support.platform import (
 
 
 class TestAuthAndWorkspaces(PlatformTestCase):
+    def test_login_redirects_do_not_accumulate_notices_in_session(self):
+        client = self.app.test_client()
+        for path in ("/", "/api/me", "/"):
+            response = client.get(path)
+            self.assertEqual(response.status_code, 302)
+            self.assertIn("/login", response.location)
+
+        with client.session_transaction() as session:
+            self.assertNotIn("_flashes", session)
+
+    def test_studio_clears_legacy_login_notices_and_preserves_session(self):
+        client = self.app.test_client()
+        response = client.post("/login", data={"username": "artist", "password": "StrongPass123!"})
+        self.assertEqual(response.status_code, 302)
+        with client.session_transaction() as session:
+            session["_flashes"] = [("message", "请先登录")] * 3
+            session["csrf_token"] = "existing-token"
+
+        self.assertEqual(client.get("/").status_code, 200)
+        with client.session_transaction() as session:
+            self.assertNotIn("_flashes", session)
+            self.assertEqual(session["csrf_token"], "existing-token")
+            self.assertEqual(session["_user_id"], self.user.get_id())
+
+    def test_login_page_preserves_unrelated_flash_messages(self):
+        client = self.app.test_client()
+        other_notice = ("info", "other message")
+        with client.session_transaction() as session:
+            session["_flashes"] = [("message", "请先登录"), other_notice]
+
+        self.assertEqual(client.get("/login").status_code, 200)
+        with client.session_transaction() as session:
+            self.assertEqual(session["_flashes"], [other_notice])
+
     def test_logout_clears_remember_cookie_and_requires_login(self):
         client = self.app.test_client()
         response = client.post(

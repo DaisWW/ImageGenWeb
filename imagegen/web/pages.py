@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from flask import current_app, jsonify, redirect, render_template, request, url_for
+from flask import current_app, jsonify, redirect, render_template, request, session, url_for
 from flask_login import current_user, login_required, login_user, logout_user
 from sqlalchemy import select
 
@@ -27,6 +27,20 @@ from .shared import (
     chat_models as chat_model_registry,
 )
 from .shared import matting_models as matting_model_registry
+
+
+@web.before_request
+def clear_legacy_login_notices() -> None:
+    if request.endpoint not in {"web.login", "web.studio", "web.admin_page"}:
+        return
+    notices = session.get("_flashes", ())
+    old_notice = ("message", "请先登录")
+    if old_notice in notices:
+        remaining = [notice for notice in notices if notice != old_notice]
+        if remaining:
+            session["_flashes"] = remaining
+        else:
+            del session["_flashes"]
 
 
 def _public_chat_models() -> list[dict]:

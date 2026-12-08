@@ -109,7 +109,7 @@ def create_app(config: dict | None = None) -> Flask:
     login_manager.init_app(app)
     csrf.init_app(app)
     login_manager.login_view = "web.login"
-    login_manager.login_message = "请先登录"
+    login_manager.login_message = None
 
     storage = ImageStorage(app.config["IMAGE_STORAGE_PATH"])
     auth = AuthService()
