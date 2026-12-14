@@ -93,6 +93,46 @@ class TestFoundations(PlatformTestCase):
             db.session.commit()
         db.session.rollback()
 
+    def test_postgresql_studio_replay_serializes_same_operation(self):
+        if db.engine.dialect.name != "postgresql":
+            self.skipTest("PostgreSQL row-lock regression")
+        user_id, workspace_id = self.user.id, self.create_workspace().id
+        request = SubmitGeneration(
+            channel_id="test",
+            model="model-b",
+            mode="text2img",
+            prompt="同一请求",
+            size="1024x1024",
+            output_format="png",
+            compression=90,
+            batch_count=1,
+            reference_ids=(),
+        )
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def submit():
+            with self.app.app_context():
+                workspace = db.session.get(Workspace, workspace_id)
+                barrier.wait(timeout=10)
+                job = self.services.generations.submit(
+                    user_id,
+                    workspace,
+                    request,
+                    studio_operation_id="a" * 32,
+                    studio_request_digest="b" * 64,
+                )
+                outcomes.append(job.id)
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(15)
+        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(len(set(outcomes)), 1)
+        self.assertEqual(db.session.scalar(select(func.count(GenerationItem.id))), 1)
+
     def test_postgresql_queue_admission_accepts_concurrent_submissions(self):
         if db.engine.dialect.name != "postgresql":
             self.skipTest("PostgreSQL row-lock regression")

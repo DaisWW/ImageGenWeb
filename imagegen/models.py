@@ -269,6 +269,14 @@ class GenerationJob(TimestampMixin, db.Model):
             postgresql_where=text("api_request_id IS NOT NULL"),
             sqlite_where=text("api_request_id IS NOT NULL"),
         ),
+        Index(
+            "uq_generation_jobs_user_studio_operation",
+            "user_id",
+            "studio_operation_id",
+            unique=True,
+            postgresql_where=text("studio_operation_id IS NOT NULL"),
+            sqlite_where=text("studio_operation_id IS NOT NULL"),
+        ),
         UniqueConstraint("mask_storage_path", name="uq_generation_jobs_mask_storage_path"),
         CheckConstraint(
             "(mask_storage_path IS NULL AND mask_target_asset_id IS NULL "
@@ -289,6 +297,8 @@ class GenerationJob(TimestampMixin, db.Model):
     )
     api_request_id: Mapped[str | None] = mapped_column(db.String(32))
     api_request_digest: Mapped[str | None] = mapped_column(db.String(64))
+    studio_operation_id: Mapped[str | None] = mapped_column(db.String(32))
+    studio_request_digest: Mapped[str | None] = mapped_column(db.String(64))
     channel_id: Mapped[str] = mapped_column(db.String(64), index=True)
     channel_label: Mapped[str] = mapped_column(db.String(100))
     channel_config_version: Mapped[str] = mapped_column(db.String(64))

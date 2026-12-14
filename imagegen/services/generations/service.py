@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from collections.abc import Iterable
 from datetime import timedelta, timezone
 from decimal import Decimal
@@ -58,6 +61,31 @@ class GenerationService:
         self.masks = GenerationMaskManager(storage)
         self.duration_estimator = GenerationDurationEstimator()
 
+    @staticmethod
+    def studio_digest(operation_id: str, data: dict, mask_content: bytes | None) -> str:
+        if not operation_id:
+            return ""
+        if not re.fullmatch("[0-9a-f]{32}", operation_id):
+            raise ServiceError("生成操作 ID 无效", status_code=400)
+        payload = {key: value for key, value in data.items() if key != "operation_id"}
+        mask_digest = hashlib.sha256(mask_content).hexdigest() if mask_content is not None else None
+        encoded = json.dumps([payload, mask_digest], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def studio_replay(self, user_id: int, operation_id: str, digest: str) -> GenerationJob | None:
+        if not operation_id:
+            return None
+        row = db.session.execute(
+            select(GenerationJob.id, GenerationJob.studio_request_digest).where(
+                GenerationJob.user_id == user_id, GenerationJob.studio_operation_id == operation_id
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        if row.studio_request_digest != digest:
+            raise ServiceError("生成操作 ID 已用于不同的参数", status_code=409)
+        return self.get_job(row.id, user_id=user_id)
+
     def submit(
         self,
         user_id: int,
@@ -66,6 +94,8 @@ class GenerationService:
         *,
         api_request_id: str | None = None,
         api_request_digest: str | None = None,
+        studio_operation_id: str = "",
+        studio_request_digest: str = "",
     ) -> GenerationJob:
         references = self.validator.load_references(workspace, request.reference_ids)
         generation_mask = self.masks.validate(request.mask, references)
@@ -84,6 +114,10 @@ class GenerationService:
         user = self.billing.lock_user(user_id)
         if not user.is_active:
             raise ServiceError("账户已被禁用", status_code=403)
+        # The user lock serializes reservations across concurrent requests.
+        replay = self.studio_replay(user_id, studio_operation_id, studio_request_digest)
+        if replay is not None:
+            return replay
         locked_workspace_id = db.session.scalar(
             select(Workspace.id)
             .where(Workspace.id == workspace.id, Workspace.user_id == user_id)
@@ -104,6 +138,8 @@ class GenerationService:
         )
         job.api_request_id = api_request_id
         job.api_request_digest = api_request_digest
+        job.studio_operation_id = studio_operation_id or None
+        job.studio_request_digest = studio_request_digest or None
         job.reserved_rmb = money(job.price_per_image_rmb * requested_count)
         stored_mask_path = ""
         try:

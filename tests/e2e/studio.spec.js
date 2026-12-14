@@ -627,6 +627,31 @@ test("open generation composer does not block workspace switching", {
   await deleteWorkspace(page, workspaceName);
 });
 
+test("generation reuses an operation only after losing the submission response", {
+  tag: "@responsive",
+}, async ({ studioPage: page }) => {
+  await mockConfiguredImageChannel(page);
+  await page.reload();
+  const ids = [];
+  await page.route("**/api/generations", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    ids.push(route.request().postDataJSON().operation_id);
+    if (ids.length === 1) return route.abort("connectionreset");
+    return route.fulfill({ status: 422, json: { error: "当前参数无效" } });
+  });
+  await page.locator("#directGenerationButton").click();
+  await page.locator("#promptInput").fill("重传测试");
+  await page.locator("#generateButton").click();
+  await expect(page.locator("#toastRegion")).toContainText("提交结果未知");
+  await page.locator("#generateButton").click();
+  await expect(page.locator("#toastRegion")).toContainText("当前参数无效");
+  await page.locator("#generateButton").click();
+  await expect.poll(() => ids.length).toBe(3);
+  expect(ids[0]).toMatch(/^[a-f0-9]{32}$/);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[2]).not.toBe(ids[1]);
+});
+
 test("generation submissions queue independently across workspace switching", {
   tag: "@responsive",
 }, async ({ studioPage: page }, testInfo) => {

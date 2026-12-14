@@ -85,6 +85,12 @@ def _generation_submission_body() -> tuple[dict, GenerationMaskInput | None]:
 def submit_generation():
     data, mask = _generation_submission_body()
     workspace = owned_workspace(str(data.get("workspace_id", "")))
+    generation_service = services().generations
+    operation_id = str(data.get("operation_id", "")).strip().lower()
+    digest = generation_service.studio_digest(operation_id, data, mask.content if mask else None)
+    replay = generation_service.studio_replay(current_user.id, operation_id, digest)
+    if replay is not None:
+        return jsonify(job=_job_payload(generation_service, replay), replayed=True), 200
     reference_ids = data.get("reference_ids", [])
     if not isinstance(reference_ids, list):
         raise ServiceError("垫图参数无效")
@@ -171,13 +177,17 @@ def submit_generation():
         moderation=str(data.get("moderation", "auto")).strip().lower(),
         mask=mask,
     )
-    generation_service = application_services.generations
-    operation_id = str(data.get("operation_id", "")).strip().lower()
     with application_services.conversations.generation_submission(
         workspace,
         operation_id=operation_id,
     ) as operation:
-        job = generation_service.submit(current_user.id, workspace, generation_request)
+        job = generation_service.submit(
+            current_user.id,
+            workspace,
+            generation_request,
+            studio_operation_id=operation_id,
+            studio_request_digest=digest,
+        )
         if operation.cancel_event.is_set():
             generation_service.cancel(job.id, user_id=current_user.id)
             operation.ensure_active()

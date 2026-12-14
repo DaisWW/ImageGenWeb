@@ -44,6 +44,33 @@ class TestGenerations(PlatformTestCase):
         self.assertEqual(user.reserved_rmb, Decimal("3.7500"))
         self.assertEqual(len(job.items), 3)
 
+    def test_studio_replay_checks_payload_and_reserves_once(self):
+        workspace = self.create_workspace()
+        client = self.user_client()
+        payload = {
+            "workspace_id": workspace.id,
+            "channel_id": "test",
+            "model": "model-b",
+            "prompt": "重传同一个任务",
+            "operation_id": "a" * 32,
+        }
+        first = client.post("/api/generations", json=payload)
+        self.assertEqual(first.status_code, 202, first.get_data(as_text=True))
+        replay = client.post("/api/generations", json=payload)
+        self.assertEqual(replay.status_code, 200)
+        self.assertTrue(replay.json["replayed"])
+        self.assertEqual(first.json["job"]["id"], replay.json["job"]["id"])
+        conflict = client.post("/api/generations", json={**payload, "prompt": "变更参数"})
+        self.assertEqual(conflict.status_code, 409)
+        db.session.expire_all()
+        self.assertEqual(db.session.get(User, self.user.id).reserved_rmb, Decimal("1.2500"))
+        saved = db.session.get(GenerationJob, first.json["job"]["id"])
+        self.assertIsNone(saved.api_request_id)
+        self.assertEqual(saved.studio_operation_id, payload["operation_id"])
+        other = client.post("/api/generations", json={**payload, "operation_id": "b" * 32})
+        self.assertEqual(other.status_code, 202)
+        self.assertNotEqual(other.json["job"]["id"], saved.id)
+
     def test_generation_api_defaults_to_final_auto_quality(self):
         workspace = self.create_workspace("默认自动质量")
         self.assertEqual(workspace.settings["generation_stage"], "final")

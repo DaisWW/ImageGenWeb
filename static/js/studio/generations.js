@@ -162,8 +162,6 @@
         return;
       }
       settings.prompt_draft_id = reviewedDraft?.id || "";
-      const operationId = this.newMessageId();
-      const operation = { operation_id: operationId };
       const requestSettings = { ...settings };
       delete requestSettings.mode;
       const requestBody = {
@@ -171,11 +169,19 @@
         ...requestSettings,
         canvas_resolution: canvasResolution,
         reference_ids: [...referenceIds],
-        operation_id: operationId,
       };
+      if (maskEdit) requestBody.mask_target_asset_id = maskEdit.assetId;
+      const signature = JSON.stringify(requestBody);
+      // Mask retries share the lifetime of the edit, so old blobs are not retained.
+      const owner = maskEdit || this;
+      const unconfirmed = owner.unconfirmedGenerations ??= new Map();
+      const pending = unconfirmed.get(signature);
+      const operationId = pending?.pop() || this.newMessageId();
+      if (!pending?.length) unconfirmed.delete(signature);
+      const operation = { operation_id: operationId };
+      requestBody.operation_id = operationId;
       let submissionBody = requestBody;
       if (maskEdit) {
-        requestBody.mask_target_asset_id = maskEdit.assetId;
         const form = new FormData();
         form.append("payload", JSON.stringify(requestBody));
         form.append("mask", maskEdit.blob, "mask.png");
@@ -183,31 +189,48 @@
       }
       this.generationSubmissionMap(workspace.id, true).set(operationId, operation);
       this.updateInteractionState();
+      let awaitingResponse = false;
+      let restorePending = Boolean(pending);
       try {
         await this.flushSettings(workspace.id);
+        awaitingResponse = true;
         const data = await UI.api("/api/generations", {
           method: "POST",
           body: submissionBody,
         });
+        if (!data?.job?.id) throw new Error("未收到任务编号，请用相同参数重试");
+        awaitingResponse = false;
+        restorePending = false;
         this.setWorkspaceJob(data.job);
         this.schedulePoll(ACTIVE_POLL_INTERVAL);
         this.updateWorkspaceJobDisplays();
         if (this.activeWorkspace?.id === workspace.id) {
-          this.jobs.unshift(data.job);
+          this.jobs = [data.job, ...this.jobs.filter((job) => job.id !== data.job.id)];
           this.renderJobs();
-          if (maskEdit) this.clearPendingMaskEdit({ silent: true });
-          this.setComposerMode("chat");
+          if (maskEdit && this.pendingMaskEdit === maskEdit) {
+            this.clearPendingMaskEdit({ silent: true });
+          }
+          if (!this.pendingMaskEdit) this.setComposerMode("chat");
         }
         await this.refreshBalance();
-        UI.toast(`任务已提交，${UI.money(Number(data.job.price_per_image_rmb) * data.job.requested_count)} 已预占`, "success");
+        UI.toast(data.replayed ? "已找回原任务，未重复预占" : `任务已提交，${UI.money(Number(data.job.price_per_image_rmb) * data.job.requested_count)} 已预占`, "success");
       } catch (error) {
+        const uncertain = !error.status || error.status >= 500 || error.status === 408
+          || error.code === "conversation_operation_conflict";
+        if (awaitingResponse ? uncertain : restorePending) {
+          const ids = unconfirmed.get(signature) || [];
+          ids.push(operationId);
+          unconfirmed.set(signature, ids);
+        }
         if (error?.code === "prompt_canvas_conflict") {
           if (this.activeWorkspace?.id === workspace.id) {
             if (this.canvasConflict) this.canvasConflict.resolution = "";
             this.updatePromptReviewState();
           }
         }
-        UI.toast(error.message, "error");
+        UI.toast(awaitingResponse && uncertain
+          ? "任务提交结果未知，请在当前页面用相同参数重试以查询原任务"
+          : error.message, "error");
       } finally {
         this.removeGenerationSubmission(workspace.id, operationId);
         this.updateInteractionState();
