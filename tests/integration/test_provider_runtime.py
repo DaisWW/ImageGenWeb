@@ -396,10 +396,20 @@ class TestProviderAndRuntime(PlatformTestCase):
                 raise self.error
 
         for error, expected, code in (
-            (requests.Timeout("timed out"), "渠道请求超时，请稍后重试", "timeout"),
+            (requests.ConnectTimeout("connect"), "连接生图渠道超时", "connect_timeout"),
+            (
+                requests.ReadTimeout("read"),
+                "等待生图响应超时，上游结果未知，已停止自动重试",
+                "timeout",
+            ),
+            (
+                requests.Timeout("timed out"),
+                "等待生图响应超时，上游结果未知，已停止自动重试",
+                "timeout",
+            ),
             (
                 requests.ConnectionError("connection reset"),
-                "无法连接生图渠道，请稍后重试",
+                "生图连接中断，上游结果未知，已停止自动重试",
                 "connection_error",
             ),
         ):

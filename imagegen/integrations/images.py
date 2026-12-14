@@ -205,17 +205,24 @@ class OpenAIImagesAdapter:
                 url,
                 headers=headers,
                 timeout=(15, channel.limits.timeout_seconds),
+                allow_redirects=False,
                 **request_data,
             )
+        except requests.ConnectTimeout as exc:
+            raise ProviderError(
+                "连接生图渠道超时",
+                code="connect_timeout",
+                details={"exception_type": exc.__class__.__name__},
+            ) from exc
         except requests.Timeout as exc:
             raise ProviderError(
-                "渠道请求超时，请稍后重试",
+                "等待生图响应超时，上游结果未知，已停止自动重试",
                 code="timeout",
                 details={"exception_type": exc.__class__.__name__},
             ) from exc
         except requests.RequestException as exc:
             raise ProviderError(
-                "无法连接生图渠道，请稍后重试",
+                "生图连接中断，上游结果未知，已停止自动重试",
                 code="connection_error",
                 details={"exception_type": exc.__class__.__name__},
             ) from exc
@@ -306,90 +313,69 @@ class OpenAIImagesAdapter:
     def _download(self, image_url: str, channel: Channel, request_id: str) -> bytes:
         current_url = image_url
         channel_origin = _url_origin(channel.base_url)
-        for _redirect in range(4):
-            try:
-                parsed, pinned_url, host_header = _pinned_download_target(current_url)
-            except ProviderError as exc:
-                raise ProviderError(
-                    str(exc),
-                    code=exc.code,
-                    status_code=exc.status_code,
-                    request_id=request_id,
-                    details=exc.details,
-                    provider_completed=True,
-                ) from exc
-            headers = {"Host": host_header}
-            if _url_origin(parsed) == channel_origin:
-                headers["Authorization"] = f"Bearer {channel.api_key}"
+        try:
+            for _redirect in range(4):
+                parsed, targets, host_header = _pinned_download_targets(current_url)
+                headers = {"Host": host_header}
+                if _url_origin(parsed) == channel_origin:
+                    headers["Authorization"] = f"Bearer {channel.api_key}"
+                result = self._fetch_image(targets, headers, channel.limits.timeout_seconds)
+                if isinstance(result, bytes):
+                    return result
+                current_url = urljoin(current_url, result)
+            raise ProviderError("图片下载重定向次数过多", code="download_error")
+        except ProviderError as exc:
+            exc.request_id = request_id
+            exc.provider_completed = True
+            raise
+
+    def _fetch_image(
+        self, targets: list[str], headers: dict[str, str], timeout: int
+    ) -> bytes | str:
+        # Only GET is replayable. Use a second validated IP when one is available.
+        for index in range(2):
             try:
                 response = self._session().get(
-                    pinned_url,
+                    targets[index % len(targets)],
                     headers=headers,
-                    timeout=(15, channel.limits.timeout_seconds),
+                    timeout=(15, timeout),
                     stream=True,
                     allow_redirects=False,
                 )
-            except requests.RequestException as exc:
-                raise ProviderError(
-                    "下载生成图片失败",
-                    code="download_error",
-                    request_id=request_id,
-                    details={"exception_type": exc.__class__.__name__},
-                    provider_completed=True,
-                ) from exc
-            if response.status_code not in {301, 302, 303, 307, 308}:
                 try:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise ProviderError("图片下载重定向缺少地址", code="download_error")
+                        return location
                     if not 200 <= response.status_code < 300:
+                        if index == 0 and response.status_code in {408, 502, 503, 504}:
+                            continue
                         raise ProviderError(
                             f"下载生成图片失败（HTTP {response.status_code}）",
                             code="download_error",
                             status_code=response.status_code,
-                            request_id=request_id,
-                            provider_completed=True,
                         )
-                    chunks: list[bytes] = []
-                    total = 0
-                    try:
-                        for chunk in response.iter_content(64 * 1024):
-                            if not chunk:
-                                continue
-                            total += len(chunk)
-                            if total > MAX_OUTPUT_BYTES:
-                                raise ProviderError(
-                                    "生成图片超过 50 MiB 限制",
-                                    code="output_too_large",
-                                    request_id=request_id,
-                                    provider_completed=True,
-                                )
-                            chunks.append(chunk)
-                    except requests.RequestException as exc:
-                        raise ProviderError(
-                            "下载生成图片失败",
-                            code="download_error",
-                            request_id=request_id,
-                            details={"exception_type": exc.__class__.__name__},
-                            provider_completed=True,
-                        ) from exc
-                    return b"".join(chunks)
+                    content = bytearray()
+                    for chunk in response.iter_content(64 * 1024):
+                        if not chunk:
+                            continue
+                        if len(content) + len(chunk) > MAX_OUTPUT_BYTES:
+                            raise ProviderError(
+                                "生成图片超过 50 MiB 限制",
+                                code="output_too_large",
+                            )
+                        content.extend(chunk)
+                    return bytes(content)
                 finally:
                     response.close()
-            location = response.headers.get("Location", "")
-            response.close()
-            if not location:
-                raise ProviderError(
-                    "图片下载重定向缺少地址",
-                    code="download_error",
-                    request_id=request_id,
-                    provider_completed=True,
-                )
-            current_url = urljoin(current_url, location)
-        else:
-            raise ProviderError(
-                "图片下载重定向次数过多",
-                code="download_error",
-                request_id=request_id,
-                provider_completed=True,
-            )
+            except requests.RequestException as exc:
+                if index:
+                    raise ProviderError(
+                        "下载生成图片失败",
+                        code="download_error",
+                        details={"exception_type": exc.__class__.__name__},
+                    ) from exc
         raise AssertionError("unreachable")
 
     def _session(self) -> requests.Session:
@@ -465,6 +451,9 @@ def _upstream_error(response: requests.Response) -> tuple[str, str]:
             )
             return code_messages[code], stable_code
 
+    if response.status_code in {408, 504, 524}:
+        return "渠道等待生图超时，上游结果未知，已停止自动重试", "timeout"
+
     status_messages = {
         401: "渠道 API Key 无效或已失效",
         403: "渠道 API Key 没有调用权限",
@@ -472,15 +461,13 @@ def _upstream_error(response: requests.Response) -> tuple[str, str]:
         500: "渠道服务暂时异常，请稍后重试",
         502: "渠道服务暂时异常，请稍后重试",
         503: "渠道服务暂时异常，请稍后重试",
-        504: "渠道服务暂时异常，请稍后重试",
-        524: "渠道网关等待生成超时",
     }
     if response.status_code in status_messages:
         return status_messages[response.status_code], "upstream_error"
     return "渠道请求失败，请稍后重试", "upstream_error"
 
 
-def _pinned_download_target(url: str):
+def _pinned_download_targets(url: str):
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname
@@ -500,12 +487,17 @@ def _pinned_download_target(url: str):
         hostname = hostname.encode("idna").decode("ascii")
     except UnicodeError as exc:
         raise ProviderError("上游返回了无效图片地址", code="invalid_response") from exc
-    address = _resolve_public_address(hostname, port or (443 if parsed.scheme == "https" else 80))
-    pinned_host = f"[{address}]" if ":" in address else address
-    pinned_netloc = f"{pinned_host}:{port}" if port is not None else pinned_host
+    addresses = _resolve_public_addresses(
+        hostname, port or (443 if parsed.scheme == "https" else 80)
+    )
+    targets = []
+    for address in addresses[:2]:
+        pinned_host = f"[{address}]" if ":" in address else address
+        pinned_netloc = f"{pinned_host}:{port}" if port is not None else pinned_host
+        targets.append(parsed._replace(netloc=pinned_netloc, fragment="").geturl())
     host = f"[{hostname}]" if ":" in hostname else hostname
     host_header = f"{host}:{port}" if port is not None else host
-    return parsed, parsed._replace(netloc=pinned_netloc, fragment="").geturl(), host_header
+    return parsed, targets, host_header
 
 
 def _url_origin(url) -> tuple[str, str, int] | None:
@@ -529,7 +521,7 @@ def _host_header_hostname(host_header: str) -> str:
     return hostname if separator and port.isdigit() else host_header
 
 
-def _resolve_public_address(hostname: str, port: int) -> str:
+def _resolve_public_addresses(hostname: str, port: int) -> list[str]:
     try:
         addresses = list(
             dict.fromkeys(
@@ -552,4 +544,4 @@ def _resolve_public_address(hostname: str, port: int) -> str:
             raise ProviderError("图片下载地址解析结果无效", code="download_error") from exc
         if not ip.is_global:
             raise ProviderError("图片下载地址指向了非公网地址", code="invalid_response")
-    return addresses[0]
+    return addresses

@@ -276,6 +276,25 @@ class TestFoundations(PlatformTestCase):
         self.assertTrue(redirect.closed)
         self.assertTrue(final.closed)
 
+    def test_download_retries_get_on_a_second_validated_address(self):
+        channel = self.app.extensions["channel_registry"].get("test")
+        adapter = OpenAIImagesAdapter()
+        failed = FakeDownloadResponse(status_code=503)
+        final = FakeDownloadResponse(body=b"ok")
+        session = RecordingDownloadSession([failed, final])
+        adapter._local.session = session
+        answers = [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443))
+            for ip in ("8.8.8.8", "1.1.1.1")
+        ]
+        with patch("imagegen.integrations.images.socket.getaddrinfo", return_value=answers):
+            self.assertEqual(adapter._download("https://cdn.example/x", channel, "req"), b"ok")
+        self.assertTrue(failed.closed and final.closed)
+        self.assertEqual(
+            [r["url"] for r in session.requests], ["https://8.8.8.8/x", "https://1.1.1.1/x"]
+        )
+        self.assertTrue(all(r["headers"] == {"Host": "cdn.example"} for r in session.requests))
+
     def test_image_download_rejects_credentials_and_non_public_dns(self):
         channel = self.app.extensions["channel_registry"].get("test")
         adapter = OpenAIImagesAdapter()
@@ -312,7 +331,9 @@ class TestFoundations(PlatformTestCase):
         channel = self.app.extensions["channel_registry"].get("test")
         response = FakeDownloadResponse(status_code=502)
         adapter = OpenAIImagesAdapter()
-        adapter._local.session = RecordingDownloadSession([response])
+        adapter._local.session = RecordingDownloadSession(
+            [response, FakeDownloadResponse(status_code=502)]
+        )
         public_result = [
             (
                 socket.AF_INET,

@@ -537,100 +537,164 @@ class TestChannelRouting(PlatformTestCase):
         self.assertEqual(unavailable_logs, 0)
         billing_proxy.release.assert_not_called()
 
-    def test_uncertain_provider_error_reconnects_five_times_then_stops(self):
-        for code in ("timeout", "connection_error"):
-            with self.subTest(code=code):
+    def test_provider_wait_holds_no_database_transaction(self):
+        job = self.submit(self.create_workspace(), channel_id="", batch_count=1)
+        item_id = job.items[0].id
+        worker = self.create_worker()
+        transactions = []
+        provider = SequenceProviderFactory([])
+        generate = provider.generate
+
+        def observe(channel, request):
+            transactions.append(db.session().in_transaction())
+            return generate(channel, request)
+
+        provider.generate = observe
+        worker.providers = provider
+        self.assertTrue(worker._claim(item_id))
+        worker._process_item(item_id)
+        self.assertEqual(transactions, [False])
+
+    def test_unknown_result_never_replays_or_switches_channel(self):
+        for code, status in (
+            ("timeout", None),
+            ("connection_error", None),
+            ("upstream_error", 408),
+            ("upstream_error", 504),
+            ("upstream_error", 524),
+        ):
+            with self.subTest(code=code, status=status):
                 db.session.query(ChannelCircuitState).delete()
-                db.session.query(GenerationAttempt).update(
-                    {GenerationAttempt.circuit_probe: False}, synchronize_session=False
-                )
                 db.session.commit()
-                workspace = self.create_workspace(code)
-                job = self.submit(workspace, channel_id="", batch_count=1)
+                job = self.submit(
+                    self.create_workspace(f"{code}-{status}"), channel_id="", batch_count=1
+                )
                 item_id = job.items[0].id
                 worker = self.create_worker()
                 worker.providers = SelectiveProviderFactory(
-                    {"current": ProviderError("刀哥调用结果未知", code=code, status_code=504)}
+                    {"current": ProviderError("结果未知", code=code, status_code=status)}
                 )
-
-                self.assertTrue(
-                    worker._claim(item_id, self.app.extensions["channel_registry"].get("current"))
-                )
-                attempt_id = db.session.scalar(
-                    select(GenerationAttempt.id).where(GenerationAttempt.item_id == item_id)
-                )
-                idempotency_key = db.session.get(GenerationAttempt, attempt_id).idempotency_key
+                attempt_id = worker._claim(item_id)
                 worker._process_item(item_id)
-
                 db.session.expire_all()
-                retried = db.session.get(GenerationItem, item_id)
-                user = db.session.get(User, self.user.id)
-                attempt = db.session.scalar(
-                    select(GenerationAttempt).where(
-                        GenerationAttempt.item_id == item_id,
-                        GenerationAttempt.attempt_number == 1,
-                    )
-                )
-                self.assertEqual(retried.status, "reconnecting")
-                self.assertEqual(retried.retry_count, 1)
-                self.assertEqual(retried.retry_limit, 5)
-                self.assertEqual(retried.attempted_channel_ids, ["current"])
-                self.assertEqual(attempt.id, attempt_id)
-                self.assertEqual(attempt.idempotency_key, idempotency_key)
-                self.assertEqual(attempt.status, "retrying")
-                self.assertEqual(user.reserved_rmb, Decimal("0.0900"))
-                self.assertEqual(worker.providers.calls, ["current"])
+                item = db.session.get(GenerationItem, item_id)
+                self.assertEqual(item.status, "interrupted")
+                self.assertEqual(item.retry_count, 0)
+                self.assertEqual(db.session.get(GenerationAttempt, attempt_id).status, "unknown")
                 self.assertIsNone(worker._claim(item_id))
-                self.assertTrue(
-                    db.session.scalar(
-                        select(RuntimeLog).where(RuntimeLog.item_id == item_id)
-                    ).details["will_retry"]
-                )
+                self.assertEqual(worker.providers.calls, ["current"])
+                self.assertEqual(db.session.get(User, self.user.id).reserved_rmb, Decimal("0.0000"))
 
-                for retry_count in range(2, 6):
-                    db.session.expire_all()
-                    retried = db.session.get(GenerationItem, item_id)
-                    state = db.session.get(ChannelCircuitState, "current")
-                    if state is not None and state.open_until is not None:
-                        state.open_until = utcnow() - timedelta(seconds=1)
-                    retried.retry_at = utcnow() - timedelta(seconds=1)
-                    db.session.commit()
-                    self.assertTrue(worker._claim(item_id), msg=f"retry_count={retry_count}")
-                    worker._process_item(item_id)
-                    db.session.expire_all()
-                    retried = db.session.get(GenerationItem, item_id)
-                    self.assertEqual(retried.status, "reconnecting")
-                    self.assertEqual(retried.retry_count, retry_count)
-                    self.assertEqual(user.reserved_rmb, Decimal("0.0900"))
+    def test_failed_download_records_provider_completion_without_regenerating(self):
+        job = self.submit(self.create_workspace(), channel_id="", batch_count=1)
+        item_id = job.items[0].id
+        worker = self.create_worker()
+        error = ProviderError(
+            "下载失败", code="download_error", provider_completed=True, status_code=504
+        )
+        worker.providers = SequenceProviderFactory([error])
+        attempt_id = worker._claim(item_id)
+        worker._process_item(item_id)
+        db.session.expire_all()
+        attempt = db.session.get(GenerationAttempt, attempt_id)
+        self.assertTrue(attempt.provider_completed)
+        self.assertEqual(attempt.status, "downstream_failed")
+        self.assertEqual(db.session.get(GenerationItem, item_id).status, "failed")
+        self.assertEqual(worker.providers.calls, ["current"])
+        self.assertEqual(db.session.get(User, self.user.id).reserved_rmb, Decimal("0.0000"))
 
-                retried.retry_at = utcnow() - timedelta(seconds=1)
-                state = db.session.get(ChannelCircuitState, "current")
-                if state is not None and state.open_until is not None:
-                    state.open_until = utcnow() - timedelta(seconds=1)
-                db.session.commit()
-                self.assertTrue(worker._claim(item_id))
-                worker._process_item(item_id)
-                db.session.expire_all()
-                retried = db.session.get(GenerationItem, item_id)
-                user = db.session.get(User, self.user.id)
-                attempt = db.session.get(GenerationAttempt, attempt_id)
-                logs = list(
-                    db.session.scalars(
-                        select(RuntimeLog)
-                        .where(RuntimeLog.item_id == item_id)
-                        .where(RuntimeLog.event == "generation.provider")
-                        .order_by(RuntimeLog.created_at, RuntimeLog.id)
-                    )
-                )
-                self.assertEqual(retried.status, "interrupted")
-                self.assertEqual(retried.retry_count, 5)
-                self.assertEqual(attempt.status, "unknown")
-                self.assertEqual(user.reserved_rmb, Decimal("0.0000"))
-                self.assertEqual(worker.providers.calls, ["current"] * 6)
-                self.assertEqual(len(logs), 6)
-                self.assertTrue(all(log.details["will_retry"] for log in logs[:5]))
-                self.assertFalse(logs[-1].details["will_retry"])
-                self.assertTrue(logs[-1].details["result_unknown"])
+    def test_connect_timeout_reconnects_five_times_then_stops(self):
+        db.session.query(ChannelCircuitState).delete()
+        db.session.query(GenerationAttempt).update(
+            {GenerationAttempt.circuit_probe: False}, synchronize_session=False
+        )
+        db.session.commit()
+        workspace = self.create_workspace("connect")
+        job = self.submit(workspace, channel_id="", batch_count=1)
+        item_id = job.items[0].id
+        worker = self.create_worker()
+        worker.providers = SelectiveProviderFactory(
+            {"current": ProviderError("连接超时", code="connect_timeout")}
+        )
+
+        self.assertTrue(
+            worker._claim(item_id, self.app.extensions["channel_registry"].get("current"))
+        )
+        attempt_id = db.session.scalar(
+            select(GenerationAttempt.id).where(GenerationAttempt.item_id == item_id)
+        )
+        idempotency_key = db.session.get(GenerationAttempt, attempt_id).idempotency_key
+        worker._process_item(item_id)
+
+        db.session.expire_all()
+        retried = db.session.get(GenerationItem, item_id)
+        user = db.session.get(User, self.user.id)
+        attempt = db.session.scalar(
+            select(GenerationAttempt).where(
+                GenerationAttempt.item_id == item_id,
+                GenerationAttempt.attempt_number == 1,
+            )
+        )
+        self.assertEqual(retried.status, "reconnecting")
+        self.assertEqual(retried.retry_count, 1)
+        self.assertEqual(retried.retry_limit, 5)
+        self.assertEqual(retried.attempted_channel_ids, ["current"])
+        self.assertEqual(attempt.id, attempt_id)
+        self.assertEqual(attempt.idempotency_key, idempotency_key)
+        self.assertEqual(attempt.status, "retrying")
+        self.assertEqual(user.reserved_rmb, Decimal("0.0900"))
+        self.assertEqual(worker.providers.calls, ["current"])
+        self.assertIsNone(worker._claim(item_id))
+        self.assertTrue(
+            db.session.scalar(select(RuntimeLog).where(RuntimeLog.item_id == item_id)).details[
+                "will_retry"
+            ]
+        )
+
+        for retry_count in range(2, 6):
+            db.session.expire_all()
+            retried = db.session.get(GenerationItem, item_id)
+            state = db.session.get(ChannelCircuitState, "current")
+            if state is not None and state.open_until is not None:
+                state.open_until = utcnow() - timedelta(seconds=1)
+            retried.retry_at = utcnow() - timedelta(seconds=1)
+            db.session.commit()
+            self.assertTrue(worker._claim(item_id), msg=f"retry_count={retry_count}")
+            worker._process_item(item_id)
+            db.session.expire_all()
+            retried = db.session.get(GenerationItem, item_id)
+            self.assertEqual(retried.status, "reconnecting")
+            self.assertEqual(retried.retry_count, retry_count)
+            self.assertEqual(user.reserved_rmb, Decimal("0.0900"))
+
+        retried.retry_at = utcnow() - timedelta(seconds=1)
+        state = db.session.get(ChannelCircuitState, "current")
+        if state is not None and state.open_until is not None:
+            state.open_until = utcnow() - timedelta(seconds=1)
+        db.session.commit()
+        self.assertTrue(worker._claim(item_id))
+        worker._process_item(item_id)
+        db.session.expire_all()
+        retried = db.session.get(GenerationItem, item_id)
+        user = db.session.get(User, self.user.id)
+        attempt = db.session.get(GenerationAttempt, attempt_id)
+        logs = list(
+            db.session.scalars(
+                select(RuntimeLog)
+                .where(RuntimeLog.item_id == item_id)
+                .where(RuntimeLog.event == "generation.provider")
+                .order_by(RuntimeLog.created_at, RuntimeLog.id)
+            )
+        )
+        self.assertEqual(retried.status, "failed")
+        self.assertEqual(retried.retry_count, 5)
+        self.assertEqual(attempt.status, "failed")
+        self.assertEqual(user.reserved_rmb, Decimal("0.0000"))
+        self.assertEqual(worker.providers.calls, ["current"] * 6)
+        self.assertEqual(len(logs), 6)
+        self.assertTrue(all(log.details["will_retry"] for log in logs[:5]))
+        self.assertFalse(logs[-1].details["will_retry"])
+        self.assertFalse(logs[-1].details["result_unknown"])
 
     def test_timeout_reconnect_success_reuses_attempt_and_charges_once(self):
         workspace = self.create_workspace()
@@ -639,7 +703,7 @@ class TestChannelRouting(PlatformTestCase):
         worker = self.create_worker()
         worker.providers = SequenceProviderFactory(
             [
-                ProviderError("刀哥调用结果未知", code="timeout", status_code=504),
+                ProviderError("连接超时", code="connect_timeout"),
                 ProviderResult(content=png_bytes(), request_id="request-after-reconnect"),
             ]
         )
@@ -660,6 +724,8 @@ class TestChannelRouting(PlatformTestCase):
         self.app.extensions["channel_registry"].reload(force=True)
         item = db.session.get(GenerationItem, item_id)
         item.retry_at = utcnow() - timedelta(seconds=1)
+        item.started_at = utcnow() - timedelta(seconds=20)
+        db.session.get(GenerationAttempt, attempt_id).started_at = item.started_at
         db.session.commit()
         self.assertEqual(worker._claim(item_id), attempt_id)
         worker._process_item(item_id)
@@ -676,6 +742,10 @@ class TestChannelRouting(PlatformTestCase):
         )
         self.assertEqual(item.status, "succeeded")
         self.assertEqual(item.retry_count, 1)
+        for record in (item, attempt):
+            self.assertIsNone(record.error_code)
+            self.assertIsNone(record.error_message)
+            self.assertGreaterEqual(record.elapsed_seconds, 20)
         self.assertEqual(saved_job.status, "succeeded")
         self.assertEqual(saved_job.charged_rmb, Decimal("0.0600"))
         self.assertEqual(user.balance_rmb, Decimal("19.9400"))
@@ -692,7 +762,7 @@ class TestChannelRouting(PlatformTestCase):
         item_id = job.items[0].id
         worker = self.create_worker()
         worker.providers = SelectiveProviderFactory(
-            {"current": ProviderError("刀哥调用结果未知", code="timeout", status_code=504)}
+            {"current": ProviderError("连接超时", code="connect_timeout")}
         )
 
         self.assertTrue(worker._claim(item_id))
@@ -710,7 +780,7 @@ class TestChannelRouting(PlatformTestCase):
         item_id = job.items[0].id
         worker = self.create_worker()
         worker.providers = SelectiveProviderFactory(
-            {"current": ProviderError("刀哥调用结果未知", code="timeout", status_code=504)}
+            {"current": ProviderError("连接超时", code="connect_timeout")}
         )
 
         attempt_id = worker._claim(item_id)
@@ -733,7 +803,7 @@ class TestChannelRouting(PlatformTestCase):
         item_id = job.items[0].id
         worker = self.create_worker()
         worker.providers = SelectiveProviderFactory(
-            {"current": ProviderError("刀哥调用结果未知", code="timeout", status_code=504)}
+            {"current": ProviderError("连接超时", code="connect_timeout")}
         )
         original_billing = worker.billing
         billing_proxy = Mock(wraps=original_billing)
@@ -884,7 +954,7 @@ class TestChannelRouting(PlatformTestCase):
         workspace = self.create_workspace("重连等待熔断冷却")
         job = self.submit(workspace, channel_id="", batch_count=1)
         item_id = job.items[0].id
-        timeout = ProviderError("刀哥调用结果未知", code="timeout", status_code=504)
+        timeout = ProviderError("连接超时", code="connect_timeout")
         worker = self.create_worker()
         worker.providers = SequenceProviderFactory(
             [
@@ -930,7 +1000,7 @@ class TestChannelRouting(PlatformTestCase):
 
     def test_reconnecting_items_share_one_half_open_probe(self):
         worker = self.create_worker()
-        timeout = ProviderError("刀哥调用结果未知", code="timeout", status_code=504)
+        timeout = ProviderError("连接超时", code="connect_timeout")
         worker.providers = SequenceProviderFactory(
             [timeout, timeout, ProviderResult(content=png_bytes(), request_id="probe-success")]
         )

@@ -1200,6 +1200,9 @@ class GenerationWorker:
                 db.session.remove()
                 return
             try:
+                if item.retry_count and item.error_code in {"timeout", "connection_error"}:
+                    # A retry queued by an older worker may already have been accepted.
+                    raise ProviderError("上游结果未知，已停止自动重试", code=item.error_code)
                 channel = self.channels.get(item.channel_id)
                 references = self._request_references(item)
                 mask = self._request_mask(item)
@@ -1221,25 +1224,25 @@ class GenerationWorker:
                     return
                 item = latest_item
                 adapter = self.providers.for_channel(channel)
-                result = adapter.generate(
-                    channel,
-                    GenerationRequest(
-                        prompt=item.prompt or item.job.prompt,
-                        model=item.job.model,
-                        size=item.job.size,
-                        quality=item.job.quality,
-                        output_format=item.job.output_format,
-                        compression=item.job.compression,
-                        transparent_background=item.job.transparent_background,
-                        moderation=(item.job.workflow or {}).get("moderation", "auto"),
-                        user=_anonymous_image_user(
-                            self.app.config["SECRET_KEY"], item.job.user_id, channel.identifier
-                        ),
-                        references=references,
-                        mask=mask,
-                        idempotency_key=attempt.idempotency_key,
+                generation_request = GenerationRequest(
+                    prompt=item.prompt or item.job.prompt,
+                    model=item.job.model,
+                    size=item.job.size,
+                    quality=item.job.quality,
+                    output_format=item.job.output_format,
+                    compression=item.job.compression,
+                    transparent_background=item.job.transparent_background,
+                    moderation=(item.job.workflow or {}).get("moderation", "auto"),
+                    user=_anonymous_image_user(
+                        self.app.config["SECRET_KEY"], item.job.user_id, channel.identifier
                     ),
+                    references=references,
+                    mask=mask,
+                    idempotency_key=attempt.idempotency_key,
                 )
+                # Do not hold a pool connection during generation or image download.
+                db.session.remove()
+                result = adapter.generate(channel, generation_request)
                 content = result.content
                 try:
                     self.storage.inspect(content)
@@ -1255,11 +1258,15 @@ class GenerationWorker:
                     self._settle_success(item_id, content, result.request_id, started, attempt_id)
                 attempt_status = "succeeded"
             except ProviderError as exc:
+                result_unknown = not exc.provider_completed and (
+                    exc.code in {"timeout", "connection_error"}
+                    or exc.status_code in {408, 504, 524}
+                )
                 attempt_status = (
                     "downstream_failed"
                     if exc.provider_completed
                     else "unknown"
-                    if exc.code in {"timeout", "connection_error"}
+                    if result_unknown
                     else "failed"
                 )
                 attempt_error = {
@@ -1278,16 +1285,12 @@ class GenerationWorker:
                         started=started,
                         details=exc.details,
                         retryable=(
-                            not exc.provider_completed and self._provider_error_is_retryable(exc)
-                        ),
-                        result_unknown=(
                             not exc.provider_completed
-                            and exc.code in {"timeout", "connection_error"}
+                            and not result_unknown
+                            and self._provider_error_is_retryable(exc)
                         ),
-                        record_channel_failure=(
-                            not exc.provider_completed
-                            and exc.code in {"timeout", "connection_error"}
-                        ),
+                        provider_completed=exc.provider_completed,
+                        result_unknown=result_unknown,
                         attempt_id=attempt_id,
                     )
             except (StorageError, OSError) as exc:
@@ -1385,9 +1388,8 @@ class GenerationWorker:
             .execution_options(populate_existing=True)
             .with_for_update()
         )
-        if state is None and not (item and item.circuit_probe):
-            return
-        if state is not None and state.open_until is not None and not (item and item.circuit_probe):
+        if (state is None or state.open_until is not None) and not (item and item.circuit_probe):
+            db.session.commit()
             return
         was_open = bool(state and state.open_until)
         if state is not None:
@@ -1444,6 +1446,16 @@ class GenerationWorker:
             query = query.with_for_update()
         return db.session.scalar(query)
 
+    @staticmethod
+    def _elapsed_since_claim(record: GenerationItem | GenerationAttempt, started: float) -> Decimal:
+        elapsed = time.monotonic() - started
+        if record.started_at is not None:
+            now = utcnow()
+            if record.started_at.tzinfo is None:
+                now = now.replace(tzinfo=None)
+            elapsed = max(elapsed, (now - record.started_at).total_seconds())
+        return Decimal(str(round(elapsed, 3)))
+
     def _finalize_attempt(
         self,
         item_id: str,
@@ -1483,7 +1495,11 @@ class GenerationWorker:
         attempt.claimed_by = None
         attempt.heartbeat_at = None
         attempt.completed_at = utcnow()
-        attempt.elapsed_seconds = Decimal(str(round(time.monotonic() - started, 3)))
+        attempt.elapsed_seconds = self._elapsed_since_claim(attempt, started)
+        if final_status == "succeeded":
+            attempt.error_code = None
+            attempt.error_message = None
+            attempt.upstream_status = None
         if code:
             attempt.error_code = str(code)[:80]
         if message:
@@ -1496,7 +1512,7 @@ class GenerationWorker:
 
     @staticmethod
     def _provider_error_is_retryable(error: ProviderError) -> bool:
-        if error.code in {"timeout", "connection_error"}:
+        if error.code == "connect_timeout":
             return False
         if error.code in {
             "adapter_error",
@@ -1505,7 +1521,7 @@ class GenerationWorker:
             return True
         status = error.status_code
         return bool(
-            status is not None and (status >= 500 or status in {401, 403, 404, 408, 409, 425, 429})
+            status is not None and (status >= 500 or status in {401, 403, 404, 409, 425, 429})
         )
 
     def _settle_success(
@@ -1559,8 +1575,12 @@ class GenerationWorker:
                 db.session.commit()
                 return
             item.status = "succeeded"
+            item.error_code = None
+            item.error_message = None
+            item.upstream_status = None
+            item.retry_at = None
             item.completed_at = utcnow()
-            item.elapsed_seconds = Decimal(str(round(time.monotonic() - started, 3)))
+            item.elapsed_seconds = self._elapsed_since_claim(item, started)
             item.upstream_request_id = request_id[:255]
             item.output_path = stored.image.relative_path
             item.thumbnail_path = stored.thumbnail_path
@@ -1587,8 +1607,9 @@ class GenerationWorker:
                 provider_label=provider_label,
                 model=job.model,
                 upstream_request_id=request_id,
-                elapsed_seconds=float(item.elapsed_seconds),
+                elapsed_seconds=round(time.monotonic() - started, 3),
                 details={
+                    "total_elapsed_seconds": float(item.elapsed_seconds),
                     "output_mime_type": stored.image.mime_type,
                     "output_byte_count": stored.image.byte_count,
                     "output_width": stored.image.width,
@@ -1613,7 +1634,7 @@ class GenerationWorker:
         started: float,
         details: dict | None = None,
         retryable: bool = False,
-        record_channel_failure: bool = False,
+        provider_completed: bool = False,
         result_unknown: bool = False,
         attempt_id: str | None = None,
     ) -> None:
@@ -1649,6 +1670,8 @@ class GenerationWorker:
             .with_for_update()
         )
         provider_id, provider_label = self._provider_fields(item, job)
+        if provider_completed:
+            attempt.provider_completed = True
         will_retry = False
         timeout_retry = False
         circuit_opened = False
@@ -1662,13 +1685,11 @@ class GenerationWorker:
             item.attempted_channel_ids = attempted
             item.circuit_probe = False
             attempt_number = len(attempted)
-            if retryable or record_channel_failure:
+            connect_timeout = code == "connect_timeout" and not provider_completed
+            if retryable or result_unknown or connect_timeout:
                 circuit_opened = self._record_channel_failure(item, provider_id, provider_label)
-            timeout_retry = (
-                result_unknown
-                and code in {"timeout", "connection_error"}
-                and int(item.retry_count or 0)
-                < int(item.retry_limit or DEFAULT_TIMEOUT_RETRY_LIMIT)
+            timeout_retry = connect_timeout and int(item.retry_count or 0) < int(
+                item.retry_limit or DEFAULT_TIMEOUT_RETRY_LIMIT
             )
             if timeout_retry:
                 item.retry_count = int(item.retry_count or 0) + 1
@@ -1685,14 +1706,14 @@ class GenerationWorker:
                 item.upstream_status = upstream_status
                 item.upstream_request_id = upstream_request_id[:255]
                 item.completed_at = None
-                item.elapsed_seconds = Decimal(str(round(time.monotonic() - started, 3)))
+                item.elapsed_seconds = self._elapsed_since_claim(item, started)
                 item.claimed_by = None
                 item.heartbeat_at = None
                 attempt.status = "retrying"
                 attempt.claimed_by = None
                 attempt.heartbeat_at = None
                 attempt.completed_at = None
-                attempt.elapsed_seconds = Decimal(str(round(time.monotonic() - started, 3)))
+                attempt.elapsed_seconds = self._elapsed_since_claim(attempt, started)
                 attempt.error_code = code[:80]
                 attempt.error_message = message[:1000]
                 if upstream_status is not None:
@@ -1711,7 +1732,7 @@ class GenerationWorker:
                     attempt.claimed_by = None
                     attempt.heartbeat_at = None
                     attempt.completed_at = utcnow()
-                    attempt.elapsed_seconds = Decimal(str(round(time.monotonic() - started, 3)))
+                    attempt.elapsed_seconds = self._elapsed_since_claim(attempt, started)
                     attempt.error_code = code[:80]
                     attempt.error_message = message[:1000]
                     if upstream_status is not None:
@@ -1725,7 +1746,7 @@ class GenerationWorker:
                 item.upstream_status = upstream_status
                 item.upstream_request_id = upstream_request_id[:255]
                 item.completed_at = utcnow()
-                item.elapsed_seconds = Decimal(str(round(time.monotonic() - started, 3)))
+                item.elapsed_seconds = self._elapsed_since_claim(item, started)
                 self.billing.release(user, job, money(job.price_per_image_rmb))
             self.generations.refresh_job_status(job)
         elapsed_seconds = round(time.monotonic() - started, 3)
@@ -1757,10 +1778,12 @@ class GenerationWorker:
                 "result_unknown": result_unknown,
                 "retry_count": int(item.retry_count or 0),
                 "retry_limit": int(item.retry_limit or DEFAULT_TIMEOUT_RETRY_LIMIT),
-                "attempt_status": "retrying"
+                "attempt_status": "downstream_failed"
+                if provider_completed
+                else "retrying"
                 if timeout_retry
                 else "unknown"
-                if record_channel_failure and not retryable
+                if result_unknown
                 else "failed",
             },
         )
@@ -1900,7 +1923,7 @@ class GenerationWorker:
             item.status = "canceled"
             item.cancel_requested_at = item.cancel_requested_at or utcnow()
             item.completed_at = utcnow()
-            item.elapsed_seconds = Decimal(str(round(time.monotonic() - started, 3)))
+            item.elapsed_seconds = self._elapsed_since_claim(item, started)
             self.billing.release(user, job, money(job.price_per_image_rmb))
         self.generations.refresh_job_status(job)
 
