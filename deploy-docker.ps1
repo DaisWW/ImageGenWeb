@@ -149,21 +149,99 @@ function Select-DeploymentMirror {
     }
 }
 
+function Get-DeploymentVolumeId {
+    param([string]$EngineId, [string[]]$Lines)
+
+    $project = $env:COMPOSE_PROJECT_NAME
+    if (-not $project) { $project = (Get-EnvValue $Lines "COMPOSE_PROJECT_NAME").Trim('"', "'") }
+    if (-not $project) { $project = "snow-ai-studio" }
+    if ($project -cnotmatch '^[a-z0-9][a-z0-9_-]*$') { throw "请检查 COMPOSE_PROJECT_NAME。" }
+
+    $names = @("${project}_postgres-data", "${project}_imagegen-data")
+    $volumes = @(docker volume ls --quiet)
+    if ($LASTEXITCODE -ne 0) { throw "无法确认现有数据卷，已停止部署。" }
+    $found = @($names | Where-Object { $_ -cin $volumes })
+    if ($found.Count -eq 0) { return }
+    if ($found.Count -ne 2) {
+        throw "项目 $project 的数据库卷或图片卷缺失。请检查 Docker 上下文和数据卷，已停止部署。"
+    }
+
+    $metadata = @(docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' @names)
+    if ($LASTEXITCODE -ne 0 -or $metadata.Count -ne 2 -or ($metadata -match '\|$')) {
+        throw "无法确认数据卷的创建时间，已停止部署。"
+    }
+    $identity = [Text.Encoding]::UTF8.GetBytes("$EngineId|$($metadata -join '|')")
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString($hash.ComputeHash($identity)).Replace("-", "")
+    } finally {
+        $hash.Dispose()
+    }
+}
+
+function Write-DeploymentFile {
+    param([string]$Path, [byte[]]$Bytes, [switch]$CreateOnly)
+
+    $temp = Join-Path (Split-Path -Parent $Path) (".tmp-env-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        [IO.File]::WriteAllBytes($temp, $Bytes)
+        if (-not $CreateOnly -and [IO.File]::Exists($Path)) {
+            [IO.File]::Replace($temp, $Path, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temp, $Path)
+        }
+    } finally {
+        [IO.File]::Delete($temp)
+    }
+}
+
+function Sync-DeploymentEnvironment {
+    param([string]$VolumeId, [switch]$Save)
+
+    $folder = Join-Path $env:LOCALAPPDATA "SnowAIStudio"
+    $path = Join-Path $folder "$VolumeId.env.dpapi"
+    $entropy = [Text.Encoding]::UTF8.GetBytes($VolumeId)
+    Add-Type -AssemblyName System.Security
+    if ($Save) {
+        $bytes = [IO.File]::ReadAllBytes($envPath)
+        $encrypted = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, "CurrentUser")
+        [IO.Directory]::CreateDirectory($folder) | Out-Null
+        Write-DeploymentFile $path $encrypted
+        return
+    }
+
+    if (-not [IO.File]::Exists($path)) {
+        throw "检测到已有数据卷但缺少 .env，未找到该卷的本机配置副本。请放回原 .env 或同一部署备份中的 deployment.env（重命名为 .env）。"
+    }
+    try {
+        $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), $entropy, "CurrentUser")
+    } catch {
+        throw "无法解密该数据卷的配置副本，请使用原 Windows 账户或放回原 .env。"
+    }
+    if ((Read-Host "检测到原数据卷。输入 Y 从本机加密副本补回缺失的 .env，保留现有数据库和图片") -ne "Y") {
+        throw "已取消，未更改部署。"
+    }
+    Write-DeploymentFile $envPath $bytes -CreateOnly
+}
+
 function Initialize-EnvironmentFile {
-    param([bool]$LanMode)
+    param([bool]$LanMode, [bool]$ExistingData, [string[]]$ExistingLines)
 
     $lines = New-Object "System.Collections.Generic.List[string]"
-    if (Test-Path -LiteralPath $envPath) {
-        [IO.File]::ReadAllLines($envPath) | ForEach-Object { $lines.Add($_) | Out-Null }
+    if ($null -ne $ExistingLines) {
+        $lines.AddRange($ExistingLines)
     } else {
         $lines.Add("# 由 deploy-docker.ps1 生成。请妥善保密并定期备份。") | Out-Null
     }
 
     Set-EnvValue $lines "POSTGRES_DB" "imagegen" | Out-Null
     Set-EnvValue $lines "POSTGRES_USER" "imagegen" | Out-Null
-    Set-EnvValue $lines "POSTGRES_PASSWORD" (New-RandomSecret) -ReplaceBlank -ReplacePlaceholder | Out-Null
-    Set-EnvValue $lines "SECRET_KEY" (New-RandomSecret -ByteLength 48) -ReplaceBlank -ReplacePlaceholder | Out-Null
-    Set-EnvValue $lines "CONFIG_ENCRYPTION_KEY" (New-RandomSecret -ByteLength 32) -ReplaceBlank | Out-Null
+    # 旧部署可用 SECRET_KEY 加密渠道。只有新库才需要初始化密钥。
+    if (-not $ExistingData) {
+        Set-EnvValue $lines "POSTGRES_PASSWORD" (New-RandomSecret) -ReplaceBlank -ReplacePlaceholder | Out-Null
+        Set-EnvValue $lines "SECRET_KEY" (New-RandomSecret -ByteLength 48) -ReplaceBlank -ReplacePlaceholder | Out-Null
+        Set-EnvValue $lines "CONFIG_ENCRYPTION_KEY" (New-RandomSecret -ByteLength 32) -ReplaceBlank | Out-Null
+    }
     Set-EnvValue $lines "ADMIN_USERNAME" $AdminUsername -ReplaceBlank | Out-Null
     $adminPassword = New-RandomSecret -ByteLength 24
     $adminPasswordChanged = Set-EnvValue $lines "ADMIN_PASSWORD" $adminPassword -ReplaceBlank -ReplacePlaceholder
@@ -205,8 +283,11 @@ function Initialize-EnvironmentFile {
     Set-EnvValue $lines "IMAGEGEN_BACKUP_TIME" "03:00" -ReplaceBlank | Out-Null
     Set-EnvValue $lines "IMAGEGEN_BACKUP_MIRROR" "" | Out-Null
 
-    [IO.File]::WriteAllLines($envPath, $lines, (New-Object Text.UTF8Encoding($false)))
-    if ($adminPasswordChanged) {
+    if (($lines -join "`n") -cne ($ExistingLines -join "`n")) {
+        $content = ($lines -join [Environment]::NewLine) + [Environment]::NewLine
+        Write-DeploymentFile $envPath ([Text.Encoding]::UTF8.GetBytes($content)) -CreateOnly:($null -eq $ExistingLines)
+    }
+    if ($adminPasswordChanged -and -not $ExistingData) {
         return $adminPassword
     }
     return $null
@@ -314,8 +395,8 @@ try {
     $previousPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = "SilentlyContinue"
-        docker info *> $null
-        $dockerReady = $LASTEXITCODE -eq 0
+        $engineId = docker info --format '{{.ID}}' 2>$null
+        $dockerReady = $LASTEXITCODE -eq 0 -and $engineId
     } finally {
         $ErrorActionPreference = $previousPreference
     }
@@ -323,9 +404,24 @@ try {
         throw "Docker 引擎未运行。请启动 Docker Desktop 后重试。"
     }
 
-    $existingBindHost = ""
+    $existingLines = $null
     if (Test-Path -LiteralPath $envPath) {
         $existingLines = [IO.File]::ReadAllLines($envPath)
+    }
+    $volumeId = Get-DeploymentVolumeId $engineId $existingLines
+    if ($volumeId) {
+        if ($null -eq $existingLines) {
+            Sync-DeploymentEnvironment $volumeId
+            $existingLines = [IO.File]::ReadAllLines($envPath)
+        }
+        foreach ($name in @("POSTGRES_PASSWORD", "SECRET_KEY")) {
+            $value = (Get-EnvValue $existingLines $name).Trim('"', "'")
+            if (-not $value -or $value -like "CHANGE_ME*") {
+                throw "已有数据卷的 .env 缺少有效的 $name。请放回原配置，已停止部署。"
+            }
+        }
+    }
+    if ($existingLines) {
         $existingBindHost = Get-EnvValue -Lines $existingLines -Name "IMAGEGEN_BIND_HOST"
         if ($existingBindHost -and $existingBindHost -notin @($lanBindHost, $loopbackBindHost)) {
             throw "IMAGEGEN_BIND_HOST 只能是 $lanBindHost 或 $loopbackBindHost，当前值 '$existingBindHost' 无效。"
@@ -333,7 +429,8 @@ try {
     }
     $effectiveLan = $Lan
 
-    $generatedAdminPassword = Initialize-EnvironmentFile -LanMode $effectiveLan
+    $generatedAdminPassword = Initialize-EnvironmentFile -LanMode $effectiveLan `
+        -ExistingData ([bool]$volumeId) -ExistingLines $existingLines
     $envLines = [IO.File]::ReadAllLines($envPath)
     $httpsProxyEnabled = Get-EnvFlag -Lines $envLines -Name "IMAGEGEN_HTTPS_ENABLED"
     $expectedWebBindHost = if ($httpsProxyEnabled) { $loopbackBindHost } elseif ($effectiveLan) { $lanBindHost } else { $loopbackBindHost }
@@ -367,10 +464,16 @@ try {
     }
 
     $preDeployBackup = $null
-    $runningServices = docker compose --project-directory $projectDir ps --services --status running
     if ($SkipPreDeployBackup) {
         Write-Warning "已跳过部署前备份；仅适用于不涉及数据库迁移、配置或数据结构的代码部署。"
-    } elseif ($LASTEXITCODE -eq 0 -and $runningServices -contains "db") {
+    } elseif ($volumeId) {
+        $runningServices = docker compose --project-directory $projectDir ps --services --status running
+        if ($LASTEXITCODE -ne 0) { throw "无法确认数据库状态，已停止部署。" }
+        if ($runningServices -notcontains "db") {
+            Write-Host "检测到已有数据卷，正在启动数据库以便备份..."
+            docker compose --project-directory $projectDir up -d --no-build --no-deps --no-recreate --wait --wait-timeout 90 db
+            if ($LASTEXITCODE -ne 0) { throw "旧数据库未就绪，已停止部署。" }
+        }
         $python = Get-Command py.exe -ErrorAction SilentlyContinue
         $pythonArguments = @("-3")
         if ($null -eq $python) {
@@ -540,9 +643,9 @@ try {
     & docker compose --project-directory $projectDir @composeProfiles up -d --no-build --remove-orphans
     if ($LASTEXITCODE -ne 0) {
         if ($preDeployBackup) {
-            Write-Warning "可用以下备份恢复：py scripts/restore.py --backup-dir `"$preDeployBackup`" --confirm RESTORE"
+            Write-Warning "已保留部署前备份：$preDeployBackup。请先检查失败服务的日志。"
         }
-        throw "docker compose 启动或数据库迁移失败。"
+        throw "服务启动失败。可运行 docker compose logs --tail 60 migrate web worker 查看具体原因。"
     }
 
     # A localhost health check cannot detect a wrongly scoped host port. Check
@@ -603,6 +706,15 @@ try {
     }
 
     Write-Host ""
+    try {
+        $currentId = Get-DeploymentVolumeId $engineId $envLines
+        if (-not $currentId -or ($volumeId -and $currentId -ne $volumeId)) {
+            throw "数据卷身份未确认。"
+        }
+        Sync-DeploymentEnvironment $currentId -Save
+    } catch {
+        Write-Warning "服务已启动，但未能保存本机加密配置副本。请单独保管 .env。"
+    }
     Write-Host "Snow AI Studio 已启动（含 Docker Lucida GPU 抠图）。" -ForegroundColor Green
     if ($httpsProxyEnabled) {
         Write-Host "本机 HTTPS 地址：https://${httpsHost}:${httpsPort}" -ForegroundColor Green
@@ -640,14 +752,9 @@ try {
         }
     }
     try {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass `
-            -File (Join-Path $projectDir "scripts\install-backup-task.ps1") `
-            -At $backupTime
-        if ($LASTEXITCODE -ne 0) {
-            throw "任务计划程序返回 $LASTEXITCODE"
-        }
+        & (Join-Path $projectDir "scripts\install-backup-task.ps1") -At $backupTime -AutoElevate
     } catch {
-        Write-Warning "每日备份任务未能自动安装：$($_.Exception.Message)"
+        Write-Warning "服务已启动，但每日备份任务未能确认。$($_.Exception.Message)"
     }
 } finally {
     foreach ($name in $temporaryImages) {

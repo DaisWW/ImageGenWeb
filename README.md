@@ -61,7 +61,7 @@ Docker 构建在容器内并行试读安装包或 Debian 签名索引，优先�
 
 Windows x64 上，备份脚本需要 Python，打包源码还需要 Git。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\download-tools.ps1` 可下载安装包，加 `-Tool Python` 或 `-Tool Git` 可只下载一个。脚本从 `windows` 下的候选地址择优下载，校验 SHA-256 后保存到 `outputs/installers/`，安装由用户手动执行。更新版本时从 Python 官网和 Git for Windows 的 GitHub Releases 获取相应校验值。
 
-通过 `deploy-docker.cmd` 启动时，脚本默认监听所有网卡的 `18081` 端口，并配置仅允许本地子网访问的 Windows 防火墙规则；仅首次配置或端口变化时请求管理员权限。脚本同时自动生成数据库密码、加密密钥和首次管理员密码，构建容器并等待健康检查，还会校验 Docker 实际发布的监听地址。
+通过 `deploy-docker.cmd` 启动时，脚本默认监听所有网卡的 `18081` 端口，并配置仅允许本地子网访问的 Windows 防火墙规则。首次配置防火墙或端口变化时可能需要 Windows 管理员授权。仅新库初始化数据库密码和加密密钥。脚本会校验 Docker 实际发布的监听地址并等待服务健康。
 
 监听地址是部署契约：局域网 HTTP 必须保持 `IMAGEGEN_BIND_HOST=0.0.0.0`；`127.0.0.1` 只允许显式本机模式或 HTTPS 反向代理的内部 Web。Compose 不会再为缺失的监听变量静默使用回环地址，部署脚本也会在启动后检查实际端口发布结果。
 
@@ -81,7 +81,7 @@ Windows x64 上，备份脚本需要 Python，打包源码还需要 Git。运行
 .\deploy-docker.ps1 -Port 18082
 ```
 
-部署脚本默认会先创建并演练完整备份；只做不涉及数据库迁移、配置或数据结构的代码部署时，可用 `-SkipPreDeployBackup` 跳过这一步以缩短停机时间：
+检测到已有数据卷时，部署脚本默认先创建并演练完整备份。数据库已停止时会先单独启动数据库。只做不涉及数据库迁移、配置或数据结构的代码部署时，可用 `-SkipPreDeployBackup` 跳过这一步以缩短停机时间：
 
 ```powershell
 .\deploy-docker.ps1 -SkipPreDeployBackup
@@ -103,7 +103,9 @@ Compose 默认通过 `deploy-docker` 启用四个服务：
 
 数据库与图片分别保存在 `postgres-data`、`imagegen-data` 命名卷。渠道、模型、价格、队列和上下文配置也保存在 PostgreSQL，重建容器不需要重新修改 YAML。服务默认 `restart: unless-stopped`：Docker 引擎恢复后容器会自动恢复。Windows 如需登录后自动恢复服务，请在 Docker Desktop 中启用 `Start Docker Desktop when you sign in`；Linux Docker Engine 设置为系统服务后可在无人登录时随系统启动。
 
-工程目录迁移后，固定 Compose 项目名会继续使用原有数据库和图片卷。
+更新时保留原目录的 `.env` 和 `backups`，将源码包解压覆盖后运行 `deploy-docker.cmd`。工程目录迁移后，固定 Compose 项目名会继续使用原有数据库和图片卷。沿用 `SECRET_KEY` 加密的旧部署可以继续将 `CONFIG_ENCRYPTION_KEY` 留空。
+
+服务健康后，脚本会用 Windows 当前账户的 DPAPI 在 `%LOCALAPPDATA%\SnowAIStudio` 下保存加密的 `.env` 副本。仅当文件缺失且 Docker 引擎、项目名、数据库和图片卷都匹配时，才提示输入 `Y` 补回配置。使用自定义项目名时，换目录前请保留原 `COMPOSE_PROJECT_NAME`。如果只找到一个卷或缺少匹配的配置副本，脚本会在停服务前退出。跨机器迁移仍需妥善保管完整备份及其中的 `deployment.env`。
 
 查看日志与更新：
 
@@ -120,7 +122,7 @@ py scripts/backup.py
 
 命令会先停止 Web 阻断新写入，再等待 Worker 完成在途任务，生成一致的数据库和文件快照。每份备份包含 `database.dump`、`files.tar.gz`、权限收紧的 `deployment.env` 和 SHA-256 `manifest.json`，随后会在临时数据库自动执行一次恢复演练。`deployment.env` 包含解密已保存 API Key 所需的密钥，必须与数据库备份一起离线加密保管；整个备份目录都不要提交到版本库。
 
-可在 `.env` 设置 `IMAGEGEN_BACKUP_MIRROR=E:\\SnowAI-Offsite`，把校验后的副本同步到另一块磁盘或已挂载的异机目录。部署脚本默认安装每天 `03:00` 的 Windows 计划任务；时间、本机保留天数和本机份数分别由 `IMAGEGEN_BACKUP_TIME`、`IMAGEGEN_BACKUP_RETENTION_DAYS`、`IMAGEGEN_BACKUP_MAX_COUNT` 控制，默认保留最近 3 份且按 3 天清理。备份任务还会清理超过 24 小时且没有清单的中断临时目录。计划任务安装需要管理员 PowerShell；部署脚本无权限时会提示但不会阻止服务启动。计划任务使用 S4U 在无人登录时运行，但不能访问需要交互凭据的网络共享；镜像路径应使用本机磁盘或已挂载且任务账户可访问的目录。手工安装或更新任务可运行：
+可在 `.env` 设置 `IMAGEGEN_BACKUP_MIRROR=E:\\SnowAI-Offsite`，把校验后的副本同步到另一块磁盘或已挂载的异机目录。部署脚本默认安装每天 `03:00` 的 Windows 计划任务；时间、本机保留天数和本机份数分别由 `IMAGEGEN_BACKUP_TIME`、`IMAGEGEN_BACKUP_RETENTION_DAYS`、`IMAGEGEN_BACKUP_MAX_COUNT` 控制，默认保留最近 3 份且按 3 天清理。备份任务还会清理超过 24 小时且没有清单的中断临时目录。部署时会核对已有任务的执行账户、时间和脚本路径。安装或更新时按需请求 Windows 管理员授权，并回读确认。取消授权时服务继续运行，脚本会提示备份任务未确认。计划任务使用 S4U 在无人登录时运行，但不能访问需要交互凭据的网络共享；镜像路径应使用本机磁盘或已挂载且任务账户可访问的目录。手工安装或更新任务可运行：
 
 ```powershell
 .\scripts\install-backup-task.ps1 -At 03:00
