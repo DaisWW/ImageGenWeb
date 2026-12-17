@@ -198,7 +198,12 @@ class BillingService:
 
     @staticmethod
     def lock_user(user_id: int) -> User:
-        user = db.session.scalar(select(User).where(User.id == user_id).with_for_update())
+        user = db.session.scalar(
+            select(User)
+            .where(User.id == user_id)
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
         if user is None:
             raise ServiceError("用户不存在", status_code=404)
         return user
