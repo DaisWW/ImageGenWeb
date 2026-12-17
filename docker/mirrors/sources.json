@@ -1,0 +1,44 @@
+{
+  "pypi": [
+    "https://mirrors.cloud.tencent.com/pypi/simple/",
+    "https://mirrors.ustc.edu.cn/pypi/simple/",
+    "https://mirrors.huaweicloud.com/repository/pypi/simple/",
+    "https://mirrors.aliyun.com/pypi/simple/",
+    "https://pypi.org/simple/"
+  ],
+  "debian": [
+    "https://mirrors.cloud.tencent.com/",
+    "https://mirrors.ustc.edu.cn/",
+    "https://mirrors.aliyun.com/",
+    "https://deb.debian.org/"
+  ],
+  "cu124": [
+    "https://mirrors.nju.edu.cn/pytorch/whl/cu124/",
+    "https://mirror.sjtu.edu.cn/pytorch-wheels/cu124/",
+    "https://download.pytorch.org/whl/cu124/"
+  ],
+  "registries": [
+    {"prefix": "docker.m.daocloud.io/library/", "url": "https://docker.m.daocloud.io/v2/"},
+    {"prefix": "public.ecr.aws/docker/library/", "url": "https://public.ecr.aws/v2/"},
+    {"prefix": "", "url": "https://registry-1.docker.io/v2/"}
+  ],
+  "windows": {
+    "python": {
+      "file": "python-3.14.11-amd64.exe",
+      "sha256": "6151191bc5710e215e92edd214056313415330105e563c8028b78054539dabae",
+      "sources": [
+        "https://mirrors.huaweicloud.com/python/3.14.11",
+        "https://mirrors.ustc.edu.cn/python/3.14.11",
+        "https://www.python.org/ftp/python/3.14.11"
+      ]
+    },
+    "git": {
+      "file": "Git-2.56.1.2-64-bit.exe",
+      "sha256": "4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f",
+      "sources": [
+        "https://mirrors.huaweicloud.com/git-for-windows/v2.56.1.windows.2",
+        "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2"
+      ]
+    }
+  }
+}

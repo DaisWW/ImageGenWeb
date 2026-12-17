@@ -2,15 +2,16 @@ ARG PYTHON_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
 FROM ${PYTHON_IMAGE}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
 RUN addgroup --system imagegen && adduser --system --ingroup imagegen imagegen
 
 COPY requirements.txt ./
-RUN python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+RUN --mount=type=bind,source=docker/mirrors,target=/mirrors \
+    --mount=type=cache,target=/root/.cache/pip \
+    python /mirrors/install.py pypi -r requirements.txt
 
 COPY alembic.ini app.py gunicorn.conf.py run_worker.py ./
 COPY migrations ./migrations

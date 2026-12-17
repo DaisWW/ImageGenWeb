@@ -59,6 +59,7 @@ services:
       context: docker/lucida
       dockerfile: Dockerfile
       additional_contexts:
+        mirrors: ./docker/mirrors
         lucida_bgr: ./.tmp-lucida-src/lucida-main/bgr
         lucida_benchmark: ./.tmp-lucida-src/lucida-main/benchmark
         lucida_serving: ./.tmp-lucida-src/lucida-main/serving

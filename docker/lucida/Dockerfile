@@ -4,28 +4,29 @@ FROM ${LUCIDA_BASE_IMAGE}
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
 
 ENV PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
     HF_HOME=/root/.cache/huggingface \
     TRANSFORMERS_CACHE=/root/.cache/huggingface \
-    PIP_DEFAULT_TIMEOUT=180 \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 curl ca-certificates \
+RUN --mount=type=bind,from=mirrors,target=/mirrors \
+    python /mirrors/install.py debian libgl1 libglib2.0-0 curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # Default: CUDA torch (cu124). CPU fallback:
 #   --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
-RUN pip install --upgrade pip \
- && pip install torch torchvision --index-url "${TORCH_INDEX_URL}"
+RUN --mount=type=bind,from=mirrors,target=/mirrors \
+    --mount=type=cache,target=/root/.cache/pip \
+    python /mirrors/install.py cu124 torch torchvision
 
 COPY pyproject.toml ./
 COPY --from=lucida_bgr . bgr/
 COPY --from=lucida_benchmark . benchmark/
-RUN pip install .
+RUN --mount=type=bind,from=mirrors,target=/mirrors \
+    --mount=type=cache,target=/root/.cache/pip \
+    python /mirrors/install.py pypi .
 
 COPY --from=lucida_serving . serving/
 COPY runtime.py lucida_runtime.py

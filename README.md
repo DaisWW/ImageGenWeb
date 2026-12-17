@@ -55,6 +55,12 @@ tests/integration/ 业务与 HTTP 合同测试
 .\deploy-docker.cmd
 ```
 
+下载来源集中在 [sources.json](docker/mirrors/sources.json)。部署时优先复用本地 Python、PostgreSQL 和 Caddy 镜像。缺少默认镜像时，脚本并行探测 `registries` 里的仓库，按响应顺序尝试拉取。自定义镜像地址继续生效。
+
+Docker 构建在容器内并行试读安装包或 Debian 签名索引，优先使用最先返回有效样本的源，安装失败自动换源。调整 `pypi`、`debian` 和 `cu124` 数组时保留地址末尾的斜杠。自定义 `LUCIDA_TORCH_INDEX_URL` 会固定使用指定的 PyTorch 索引。
+
+Windows x64 上，备份脚本需要 Python，打包源码还需要 Git。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\download-tools.ps1` 可下载安装包，加 `-Tool Python` 或 `-Tool Git` 可只下载一个。脚本从 `windows` 下的候选地址择优下载，校验 SHA-256 后保存到 `outputs/installers/`，安装由用户手动执行。更新版本时从 Python 官网和 Git for Windows 的 GitHub Releases 获取相应校验值。
+
 通过 `deploy-docker.cmd` 启动时，脚本默认监听所有网卡的 `18081` 端口，并配置仅允许本地子网访问的 Windows 防火墙规则；仅首次配置或端口变化时请求管理员权限。脚本同时自动生成数据库密码、加密密钥和首次管理员密码，构建容器并等待健康检查，还会校验 Docker 实际发布的监听地址。
 
 监听地址是部署契约：局域网 HTTP 必须保持 `IMAGEGEN_BIND_HOST=0.0.0.0`；`127.0.0.1` 只允许显式本机模式或 HTTPS 反向代理的内部 Web。Compose 不会再为缺失的监听变量静默使用回环地址，部署脚本也会在启动后检查实际端口发布结果。

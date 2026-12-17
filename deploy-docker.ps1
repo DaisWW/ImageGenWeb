@@ -26,6 +26,8 @@ if ($LocalOnly) {
 }
 
 $projectDir = $PSScriptRoot
+. "$projectDir\scripts\mirrors.ps1"
+$temporaryImages = [System.Collections.Generic.List[string]]::new()
 $envPath = Join-Path $projectDir ".env"
 $firewallRuleName = "Snow AI Studio LAN"
 $httpsFirewallRuleName = "Snow AI Studio HTTPS LAN"
@@ -132,6 +134,19 @@ function Get-EnvValue {
         }
     }
     return ""
+}
+
+function Select-DeploymentMirror {
+    param([string]$Name, [string]$DefaultImage)
+
+    if ([Environment]::GetEnvironmentVariable($Name) -or
+        (Get-EnvValue -Lines $envLines -Name $Name) -cne $DefaultImage) { return }
+
+    $selected = Resolve-PublicImage $DefaultImage
+    if ($selected -cne $DefaultImage) {
+        [Environment]::SetEnvironmentVariable($Name, $selected)
+        $temporaryImages.Add($Name)
+    }
 }
 
 function Initialize-EnvironmentFile {
@@ -462,6 +477,8 @@ try {
 
     $lucidaImageAvailable = Test-LocallyUsableLucidaImage -Image $lucidaImage
     if (-not $NoBuild) {
+        $defaultPython = "docker.m.daocloud.io/library/python:3.12-slim"
+        Select-DeploymentMirror "PYTHON_IMAGE" $defaultPython
         Write-Host "正在构建主站与 Worker 镜像..."
         & docker compose --project-directory $projectDir build web
         if ($LASTEXITCODE -ne 0) {
@@ -478,7 +495,13 @@ try {
 
             $lucidaBuildBase = $lucidaBaseImage
             if (-not (Test-LocallyUsableLucidaImage -Image $lucidaBuildBase)) {
-                $lucidaBuildBase = "docker.m.daocloud.io/library/python:3.12-slim"
+                $lucidaBuildBase = $env:LUCIDA_BASE_IMAGE
+                if (-not $lucidaBuildBase) {
+                    $lucidaBuildBase = Get-EnvValue -Lines $envLines -Name "LUCIDA_BASE_IMAGE"
+                }
+                if (-not $lucidaBuildBase) {
+                    $lucidaBuildBase = Resolve-PublicImage $defaultPython
+                }
                 Write-Host "未找到 GPU 底座，将执行首次 CUDA 依赖构建（可能需要较长时间）。"
             } else {
                 Write-Host "复用 GPU Lucida 构建底座：$lucidaBaseImage" -ForegroundColor Green
@@ -490,7 +513,7 @@ try {
             if ($LASTEXITCODE -ne 0) {
                 throw "GPU Lucida 镜像构建失败。"
             }
-            if ($lucidaBuildBase -eq "docker.m.daocloud.io/library/python:3.12-slim") {
+            if ($lucidaBuildBase -ne $lucidaBaseImage) {
                 docker tag $lucidaImage $lucidaBaseImage
                 if ($LASTEXITCODE -ne 0) {
                     throw "无法保存 GPU Lucida 构建底座。"
@@ -508,8 +531,10 @@ try {
         Write-Host "GPU Lucida 镜像 CUDA 检查通过：$lucidaImage" -ForegroundColor Green
     }
 
+    Select-DeploymentMirror "POSTGRES_IMAGE" "docker.m.daocloud.io/library/postgres:17-alpine"
     $composeProfiles = @("--profile", "lucida")
     if ($httpsProxyEnabled) {
+        Select-DeploymentMirror "CADDY_IMAGE" "caddy:2-alpine"
         $composeProfiles += @("--profile", "https")
     }
     & docker compose --project-directory $projectDir @composeProfiles up -d --no-build --remove-orphans
@@ -625,5 +650,8 @@ try {
         Write-Warning "每日备份任务未能自动安装：$($_.Exception.Message)"
     }
 } finally {
+    foreach ($name in $temporaryImages) {
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
     Pop-Location
 }
