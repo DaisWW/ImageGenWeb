@@ -7,7 +7,7 @@ from ..extensions import db
 from ..models import GenerationJob, ImageTestRun, ImageTestSuite, WorkerState
 from ..serializers import _iso
 from ..services.generations import ACTIVE_GENERATION_STATUSES
-from ..services.image_tests import MAX_TEST_IMAGES, MAX_TEST_QUESTIONS
+from ..services.image_tests import HISTORY_PAGE_SIZE, MAX_TEST_IMAGES, MAX_TEST_QUESTIONS
 from ..worker_health import worker_heartbeat_is_fresh
 from . import web
 from .shared import (
@@ -19,8 +19,6 @@ from .shared import (
     services,
     storage,
 )
-
-_HISTORY_PAGE_SIZE = 20
 
 
 @web.get("/api/admin/image-tests")
@@ -62,12 +60,19 @@ def delete_image_test_suite(suite_id: str):
 @admin_required
 def image_test_runs():
     offset = min(100000, max(0, request.args.get("offset", 0, type=int)))
-    rows, total = services().image_test_runs.list_runs(_HISTORY_PAGE_SIZE, offset)
+    rows, total = services().image_test_runs.list_runs(HISTORY_PAGE_SIZE, offset)
     return jsonify(
         runs=[_run_summary(run, counts) for run, counts in rows],
         total=total,
-        limit=_HISTORY_PAGE_SIZE,
+        limit=HISTORY_PAGE_SIZE,
     )
+
+
+@web.delete("/api/admin/image-tests/runs")
+@admin_required
+def delete_image_test_runs():
+    services().image_test_runs.delete_runs(current_user.id, json_body().get("run_ids"))
+    return jsonify(ok=True)
 
 
 @web.post("/api/admin/image-tests/runs")

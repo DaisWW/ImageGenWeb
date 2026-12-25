@@ -1,17 +1,137 @@
 from datetime import timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import yaml
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 
 from imagegen.extensions import db
-from imagegen.models import GenerationJob, ImageTestRun, WalletLedger, utcnow
+from imagegen.models import AuditLog, GenerationJob, ImageTestRun, User, WalletLedger, utcnow
+from imagegen.storage import StorageError
 from tests.support.platform import CHANNEL_CONFIG, FakeProviderFactory, PlatformTestCase
 
 ROOT = "/api/admin/image-tests"
 
 
 class TestAdminImageTests(PlatformTestCase):
+    def _run_request(self, admin):
+        suite = admin.get(ROOT).json["suites"][0]
+        return {
+            "request_id": uuid4().hex,
+            "suite_id": suite["id"],
+            "suite_revision": suite["revision"],
+            "targets": [{"channel_id": "test", "model": "model-a"}],
+        }
+
+    def test_delete_waits_for_concurrent_retry_before_removing_files(self):
+        if db.engine.dialect.name != "postgresql":
+            self.skipTest("PostgreSQL row-lock regression")
+        admin = self.admin_client()
+        run = admin.post(f"{ROOT}/runs", json=self._run_request(admin)).json["run"]
+        item = db.session.get(GenerationJob, run["results"][0]["id"]).items[0]
+        worker = self.create_worker()
+        worker.providers = FakeProviderFactory()
+        self.assertTrue(worker._claim(item.id))
+        worker._process_item(item.id)
+        db.session.expire_all()
+        image = worker.storage.read(item.output_path)
+        actor = self.admin.id
+        # A retry has locked the actor and is about to read the same batch.
+        with db.engine.begin() as retry:
+            retry.execute(select(User.id).where(User.id == actor).with_for_update())
+            db.session.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            with self.assertRaises(OperationalError) as blocked:
+                self.services.image_test_runs.delete_runs(actor, [run["id"]])
+            self.assertEqual(blocked.exception.orig.sqlstate, "55P03")
+        self.assertTrue(image.is_file())
+        self.assertEqual(admin.get(f"{ROOT}/runs/{run['id']}").status_code, 200)
+
+    def test_delete_history_protects_active_runs_and_keeps_costs(self):
+        admin = self.admin_client()
+        path = f"{ROOT}/runs"
+        request = self._run_request(admin)
+        first, second, third = [
+            admin.post(path, json={**request, "request_id": key}).json["run"]
+            for key in (request["request_id"], uuid4().hex, uuid4().hex)
+        ]
+        first_path = f"{path}/{first['id']}"
+        job_id = first["results"][0]["id"]
+        item = db.session.get(GenerationJob, job_id).items[0]
+        worker = self.create_worker()
+        worker.providers = FakeProviderFactory()
+        self.assertTrue(worker._claim(item.id))
+        worker._process_item(item.id)
+        db.session.expire_all()
+        result = admin.get(first_path).json["run"]["results"][0]
+        image = worker.storage.read(item.output_path)
+        thumbnail = worker.storage.read(item.thumbnail_path)
+        price = item.provider_price_rmb
+        self.assertGreater(price, 0)
+        selection = {"run_ids": [first["id"], second["id"]]}
+        with self.app.app_context():
+            self.assertEqual(self.user_client().delete(path, json=selection).status_code, 403)
+        for invalid in ([], None, [first["id"], 2], ["bad"], [uuid4().hex for _ in range(21)]):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(admin.delete(path, json={"run_ids": invalid}).status_code, 400)
+        self.assertEqual(admin.delete(path, json=selection).status_code, 409)
+        running = db.session.get(GenerationJob, second["results"][0]["id"]).items[0]
+        self.assertTrue(worker._claim(running.id))
+        self.assertEqual(admin.delete(path, json=selection).status_code, 409)
+        self.assertTrue(image.is_file())
+        self.assertTrue(thumbnail.is_file())
+        admin.post(f"{path}/{second['id']}/cancel")
+        with patch.object(worker.storage, "delete_job_directory", side_effect=StorageError("busy")):
+            self.assertEqual(admin.delete(path, json=selection).status_code, 503)
+        self.assertTrue(image.is_file())
+        self.assertEqual(admin.get(first_path).json["run"]["results"][0], result)
+
+        def partial_cleanup(*_args):
+            image.unlink()
+            raise StorageError("busy")
+
+        with patch.object(worker.storage, "delete_job_directory", side_effect=partial_cleanup):
+            self.assertEqual(admin.delete(path, json=selection).status_code, 503)
+        self.assertEqual(admin.get(path).json["total"], 3)
+        self.assertTrue(thumbnail.is_file())
+        self.assertIsNone(admin.get(first_path).json["run"]["results"][0]["image_url"])
+        self.assertIsNotNone(item.thumbnail_path)
+        self.assertEqual(admin.delete(path, json=selection).status_code, 200)
+        db.session.expire_all()
+        self.assertFalse(image.exists())
+        self.assertFalse(thumbnail.exists())
+        history = admin.get(path).json
+        self.assertEqual(history["total"], 1)
+        self.assertEqual(history["runs"][0]["id"], third["id"])
+        self.assertEqual(admin.delete(path, json=selection).status_code, 404)
+        for url in (first_path, result["image_url"], result["thumbnail_url"]):
+            self.assertEqual(admin.get(url).status_code, 404)
+        verdict = admin.put(f"{first_path}/results/{job_id}", json={"verdict": "pass"})
+        self.assertEqual(verdict.status_code, 404)
+        self.assertEqual(admin.post(path, json=request).status_code, 409)
+        self.assertEqual(
+            admin.post(f"{first_path}/retry", json={"request_id": uuid4().hex}).status_code, 404
+        )
+        self.assertEqual(item.provider_price_rmb, price)
+        self.assertIsNone(item.output_path)
+        self.assertIsNone(item.thumbnail_path)
+        self.assertFalse(item.prompt)
+        self.assertFalse(item.job.prompt)
+        run = db.session.get(ImageTestRun, first["id"])
+        self.assertEqual(format(run.estimated_rmb, ".4f"), first["estimated_rmb"])
+        self.assertFalse(run.questions)
+        audits = dict(
+            db.session.execute(
+                select(AuditLog.target_id, AuditLog.details).where(
+                    AuditLog.action == "image_test.run.delete"
+                )
+            ).all()
+        )
+        self.assertEqual(set(audits), set(selection["run_ids"]))
+        self.assertEqual(
+            audits[first["id"]], {"total_images": 1, "estimated_rmb": first["estimated_rmb"]}
+        )
+
     def test_batch_preserves_questions_routes_each_image_and_keeps_wallet_clear(self):
         config = yaml.safe_load(CHANNEL_CONFIG)
         config["channels"].append({**config["channels"][0], "id": "other", "label": "另一个渠道"})

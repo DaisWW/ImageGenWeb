@@ -254,6 +254,7 @@ class ImageTestRun(db.Model):
     request_digest: Mapped[str] = mapped_column(db.String(64))
     retry_of: Mapped[str | None] = mapped_column(db.String(32))
     created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    deleted_at: Mapped[datetime | None]
 
 
 class GenerationJob(TimestampMixin, db.Model):

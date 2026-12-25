@@ -6,7 +6,7 @@ import re
 from collections import defaultdict
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import defer, joinedload, load_only
 
 from ..config.channels import Channel
@@ -21,13 +21,16 @@ from ..models import (
     ImageTestSuite,
     Workspace,
     new_public_id,
+    utcnow,
 )
+from ..storage import StorageError
 from .common import normalize_image_size
 from .generations import ACTIVE_GENERATION_STATUSES, GenerationService, SubmitGeneration
 from .settings import SystemSettingsService
 
 MAX_TEST_IMAGES = 100
 MAX_TEST_QUESTIONS = 20
+HISTORY_PAGE_SIZE = 20
 TEST_QUALITIES = ("auto", "low", "medium", "high")
 
 
@@ -44,13 +47,14 @@ def _bounded_text(value: object, limit: int, label: str, *, optional: bool = Fal
     return text
 
 
-def _record_audit(user_id: int, action: str, target_id: str, kind: str) -> None:
+def _record_audit(user_id: int, action: str, target_id: str, kind: str, **details) -> None:
     db.session.add(
         AuditLog(
             actor_user_id=user_id,
             action=f"image_test.{action}",
             target_type=f"image_test_{kind}",
             target_id=target_id,
+            details=details,
         )
     )
 
@@ -160,11 +164,17 @@ class ImageTestRunService:
         self.generations = generations
         self.suites = suites
 
+    def _lock_admin(self, user_id: int) -> None:
+        # The audit FK also locks the actor. Always take this lock before the run.
+        user = self.generations.billing.lock_user(user_id)
+        if not user.is_admin or not user.is_active:
+            raise ServiceError("没有生图测评权限", status_code=403)
+
     def _run_cases(
         self, data: dict, retry_of: str | None
     ) -> tuple[str, list[dict], list[tuple[int, str, str]]]:
         if retry_of:
-            original = self.get_run(retry_of)
+            original = self.get_run(retry_of, lock=True)
             jobs = self.jobs(retry_of)
             if any(job.status in ACTIVE_GENERATION_STATUSES for job in jobs):
                 raise ServiceError("请等当前批次结束后重试", status_code=409)
@@ -201,11 +211,11 @@ class ImageTestRunService:
             ).encode()
         ).hexdigest()
         try:
-            user = self.generations.billing.lock_user(user_id)
-            if not user.is_admin or not user.is_active:
-                raise ServiceError("没有生图测评权限", status_code=403)
+            self._lock_admin(user_id)
             existing = db.session.get(ImageTestRun, run_id)
             if existing:
+                if existing.deleted_at is not None:
+                    raise ServiceError("该请求对应的测评批次已删除", status_code=409)
                 if existing.request_digest != digest:
                     raise ServiceError("测试请求 ID 已用于其他批次", status_code=409)
                 return existing
@@ -284,10 +294,10 @@ class ImageTestRunService:
         return requests
 
     @staticmethod
-    def get_run(run_id: str, *, include_questions: bool = True) -> ImageTestRun:
+    def get_run(run_id: str, *, include_questions: bool = True, lock: bool = False) -> ImageTestRun:
         options = () if include_questions else (defer(ImageTestRun.questions),)
-        run = db.session.get(ImageTestRun, run_id, options=options)
-        if run is None:
+        run = db.session.get(ImageTestRun, run_id, options=options, with_for_update=lock)
+        if run is None or run.deleted_at is not None:
             raise ServiceError("测评批次不存在或已过期", status_code=404)
         return run
 
@@ -312,9 +322,11 @@ class ImageTestRunService:
 
     @staticmethod
     def list_runs(limit: int, offset: int) -> tuple[list[tuple[ImageTestRun, dict[str, int]]], int]:
+        visible = ImageTestRun.deleted_at.is_(None)
         runs = list(
             db.session.scalars(
                 select(ImageTestRun)
+                .where(visible)
                 .options(
                     load_only(
                         ImageTestRun.suite_name,
@@ -336,8 +348,122 @@ class ImageTestRunService:
             .group_by(GenerationJob.image_test_run_id, GenerationJob.status)
         ):
             counts[run_id][status] = count
-        total = db.session.scalar(select(func.count()).select_from(ImageTestRun))
+        total = db.session.scalar(select(func.count()).select_from(ImageTestRun).where(visible))
         return [(run, counts[run.id]) for run in runs], total
+
+    def delete_runs(self, user_id: int, run_ids: object) -> None:
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= HISTORY_PAGE_SIZE:
+            raise ServiceError(f"请选择 1 到 {HISTORY_PAGE_SIZE} 个测评批次")
+        if any(
+            not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key) for key in run_ids
+        ):
+            raise ServiceError("测评批次 ID 无效")
+        try:
+            self._lock_admin(user_id)
+            runs = db.session.scalars(
+                select(ImageTestRun)
+                .options(load_only(ImageTestRun.total_images, ImageTestRun.estimated_rmb))
+                .where(ImageTestRun.id.in_(run_ids), ImageTestRun.deleted_at.is_(None))
+                .order_by(ImageTestRun.id)
+                .with_for_update()
+            ).all()
+            if len(runs) != len(set(run_ids)):
+                raise ServiceError("部分测评批次已删除或已过期，请刷新后重试", status_code=404)
+            # Lock jobs in the same order for overlapping selections. Each test job has one item.
+            jobs = db.session.execute(
+                select(
+                    GenerationJob.id,
+                    GenerationJob.user_id,
+                    GenerationJob.workspace_id,
+                    GenerationJob.status,
+                    GenerationItem.status.label("item_status"),
+                    (
+                        GenerationItem.output_path.is_not(None)
+                        | GenerationItem.thumbnail_path.is_not(None)
+                    ).label("has_output"),
+                )
+                .outerjoin(GenerationItem)
+                .where(
+                    GenerationJob.image_test_run_id.in_(run_ids),
+                    GenerationJob.kind == IMAGE_TEST_KIND,
+                )
+                .order_by(GenerationJob.id)
+                .with_for_update(of=GenerationJob)
+            ).all()
+            if any(
+                job.status in ACTIVE_GENERATION_STATUSES
+                or job.item_status in ACTIVE_GENERATION_STATUSES
+                for job in jobs
+            ):
+                raise ServiceError("所选批次仍有任务未结束，暂时无法删除", status_code=409)
+
+            removed = []
+            for job in jobs:
+                if not job.has_output:
+                    continue
+                try:
+                    self.generations.storage.delete_job_directory(
+                        job.user_id, job.workspace_id, job.id
+                    )
+                except StorageError:
+                    self._stage_cleanup_progress(removed, job.id)
+                    raise
+                removed.append(job.id)
+
+            # Keep prices and request IDs until normal retention.
+            job_ids = [job.id for job in jobs]
+            db.session.execute(
+                update(GenerationItem)
+                .where(GenerationItem.job_id.in_(job_ids))
+                .values(prompt="", output_path=None, thumbnail_path=None)
+            )
+            db.session.execute(
+                update(GenerationJob)
+                .where(GenerationJob.id.in_(job_ids))
+                .values(prompt="", image_test_verdict=None)
+            )
+            now = utcnow()
+            for run in runs:
+                run.deleted_at = now
+                run.questions = []
+                run.suite_name = ""
+                _record_audit(
+                    user_id,
+                    "run.delete",
+                    run.id,
+                    "run",
+                    total_images=run.total_images,
+                    estimated_rmb=format(run.estimated_rmb, ".4f"),
+                )
+            db.session.commit()
+        except StorageError as exc:
+            # Only completed file removals are staged. The batches remain available for retry.
+            db.session.commit()
+            raise ServiceError("部分测评图片清理失败，请重试删除", status_code=503) from exc
+        except Exception:
+            db.session.rollback()
+            raise
+
+    def _stage_cleanup_progress(self, removed: list[str], failed_job_id: str) -> None:
+        # A directory deletion can fail after removing just the image or thumbnail.
+        if removed:
+            db.session.execute(
+                update(GenerationItem)
+                .where(GenerationItem.job_id.in_(removed))
+                .values(output_path=None, thumbnail_path=None)
+            )
+        item = db.session.scalar(
+            select(GenerationItem)
+            .options(load_only(GenerationItem.output_path, GenerationItem.thumbnail_path))
+            .where(GenerationItem.job_id == failed_job_id)
+        )
+        for field in ("output_path", "thumbnail_path"):
+            path = getattr(item, field)
+            if path:
+                try:
+                    self.generations.storage.read(path)
+                except FileNotFoundError:
+                    setattr(item, field, None)
 
     def cancel(self, user_id: int, run_id: str) -> ImageTestRun:
         run = self.get_run(run_id)
@@ -354,6 +480,7 @@ class ImageTestRunService:
     def review(run_id: str, job_id: str, verdict: object) -> None:
         if verdict not in ("", "pass", "fail", "review"):
             raise ServiceError("复核标记无效")
+        ImageTestRunService.get_run(run_id, include_questions=False, lock=True)
         job = db.session.scalar(
             select(GenerationJob)
             .where(GenerationJob.id == job_id, GenerationJob.image_test_run_id == run_id)
