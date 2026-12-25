@@ -225,6 +225,7 @@
       this.currentId = "";
       this.historyId = "";
       this.offset = 0;
+      this.historyVersion = 0;
       this.detailVersion = 0;
       this.bind();
     }
@@ -235,6 +236,12 @@
         const batch = event.target.closest("[data-test-run]");
         if (batch) this.openHistoryRun(batch.dataset.testRun);
       });
+      el.HistoryRuns.addEventListener("change", () => this.updateSelection());
+      el.HistoryAll.addEventListener("change", () => {
+        for (const box of this.historyBoxes()) box.checked = el.HistoryAll.checked;
+        this.updateSelection();
+      });
+      el.DeleteRuns.addEventListener("click", () => this.deleteSelected());
       el.Previous.addEventListener("click", () => this.loadHistory(this.offset - this.history.limit));
       el.Next.addEventListener("click", () => this.loadHistory(this.offset + this.history.limit));
       el.CompareQuestion.addEventListener("change", () => this.renderComparison());
@@ -254,8 +261,9 @@
         await this.loadHistory(this.offset);
       } else if (page === "workbench") {
         if (!this.currentId) {
+          const version = this.detailVersion;
           const { runs } = await UI.api(`${apiRoot}/runs`);
-          if (!this.currentId) this.currentId = runs[0]?.id || "";
+          if (this.detailVersion === version) this.currentId = runs[0]?.id || "";
         }
         if (this.app.page === "workbench" && (refresh || this.run?.id !== this.currentId)) {
           await this.loadRun(this.currentId);
@@ -272,42 +280,107 @@
     }
 
     async loadHistory(offset) {
-      const version = this.historyVersion = (this.historyVersion || 0) + 1;
+      if (this.actionPending === "delete") return;
+      const version = ++this.historyVersion;
+      this.el.HistoryList.inert = true;
       this.el.Previous.disabled = true;
       this.el.Next.disabled = true;
       try {
         const history = await UI.api(`${apiRoot}/runs?offset=${offset}`);
         if (this.app.page !== "history" || this.historyVersion !== version) return;
+        if (offset && offset >= history.total) {
+          return this.loadHistory(Math.max(0, Math.floor((history.total - 1) / history.limit) * history.limit));
+        }
         this.history = history;
         this.offset = offset;
         const id = history.runs.some((run) => run.id === this.historyId) ? this.historyId : history.runs[0]?.id || "";
-        this.el.HistoryTotal.textContent = `共 ${history.total} 批`;
+        this.renderHistory();
         this.openHistoryRun(id);
       } catch (error) {
-        this.app.setError(error.message);
+        if (this.app.page === "history" && this.historyVersion === version) this.app.setError(error.message);
       } finally {
-        if (this.historyVersion === version && this.history) {
+        if (this.historyVersion === version) {
+          this.el.HistoryList.inert = false;
           this.el.Previous.disabled = !this.offset;
-          this.el.Next.disabled = this.offset + this.history.limit >= this.history.total;
+          this.el.Next.disabled = !this.history || this.offset + this.history.limit >= this.history.total;
         }
       }
     }
 
     openHistoryRun(id) {
       this.historyId = id;
-      this.renderHistory();
+      for (const button of this.el.HistoryRuns.querySelectorAll("[data-test-run]")) {
+        button.setAttribute("aria-pressed", String(button.dataset.testRun === id));
+      }
       this.loadRun(id);
     }
 
     renderHistory() {
-      this.el.HistoryRuns.innerHTML = this.history.runs.map((entry) => {
-        const run = this.run?.id === entry.id ? this.run : entry;
-        return `<button class="image-test-history-entry" type="button" data-test-run="${run.id}"
-          aria-pressed="${run.id === this.historyId}">
-          <strong>${escape(run.suite_name)}${run.retry_of ? " · 重试" : ""}</strong>
-          <small>${escape(UI.dateTime(run.created_at))} · ${run.finished}/${run.total} 张已处理</small>
-        </button>`;
+      this.el.HistoryTotal.textContent = `共 ${this.history.total} 批`;
+      this.el.HistoryRuns.innerHTML = this.history.runs.map((run) => {
+        const name = escape(run.suite_name) + (run.retry_of ? " · 重试" : "");
+        const date = escape(UI.dateTime(run.created_at));
+        return `<div class="image-test-history-row">
+          <label class="check-line" title="${run.active ? "批次结束后可删除" : "选择批次"}">
+            <input type="checkbox" value="${run.id}" aria-label="选择批次 ${name} ${date}" ${run.active ? "disabled" : ""}>
+          </label>
+          <button class="image-test-history-entry" type="button" data-test-run="${run.id}">
+            <strong>${name}</strong>
+            <small>${date} · ${run.finished}/${run.total} 张已处理</small>
+          </button>
+        </div>`;
       }).join("") || '<p class="image-test-empty">暂无历史批次。</p>';
+      this.updateSelection();
+    }
+
+    historyBoxes() {
+      return [...this.el.HistoryRuns.querySelectorAll("input:enabled")];
+    }
+
+    updateSelection() {
+      const boxes = this.historyBoxes();
+      const count = boxes.filter((box) => box.checked).length;
+      const { HistoryAll, DeleteRuns } = this.el;
+      HistoryAll.disabled = !boxes.length;
+      HistoryAll.checked = count > 0 && count === boxes.length;
+      HistoryAll.indeterminate = count > 0 && count < boxes.length;
+      DeleteRuns.disabled = !count;
+      DeleteRuns.textContent = count ? `删除所选 (${count})` : "删除所选";
+    }
+
+    async deleteSelected() {
+      const ids = this.historyBoxes().filter((box) => box.checked).map((box) => box.value);
+      if (!ids.length || this.actionPending) return;
+      if (!window.confirm(`确定删除选中的 ${ids.length} 个测评批次及其图片？删除后无法恢复，费用统计会保留。`)) return;
+      this.actionPending = "delete";
+      this.el.HistoryList.inert = true;
+      this.app.setError("");
+      try {
+        await UI.api(`${apiRoot}/runs`, { method: "DELETE", body: { run_ids: ids } });
+        const displayed = this.app.page === "history" ? this.historyId : this.currentId;
+        if (ids.includes(displayed) || ids.includes(this.run?.id)) {
+          ++this.detailVersion;
+          this.showRun(null);
+        }
+        if (ids.includes(this.currentId)) this.currentId = "";
+        if (ids.includes(this.historyId)) this.historyId = "";
+        // A failed refresh must not leave deleted batches selected or clickable.
+        this.history.runs = this.history.runs.filter((run) => !ids.includes(run.id));
+        this.history.total = Math.max(0, this.history.total - ids.length);
+        this.renderHistory();
+        UI.toast(`已删除 ${ids.length} 个测评批次`, "success");
+      } catch (error) {
+        this.app.setError(error.message);
+        if (error.status !== 404 && error.status !== 409) {
+          if (this.app.page === "history" && ids.includes(this.historyId)) this.loadRun(this.historyId);
+          return;
+        }
+      } finally {
+        this.el.HistoryList.inert = false;
+        this.actionPending = false;
+        this.app.updateEstimate();
+      }
+      if (this.app.page === "history") await this.loadHistory(this.offset);
     }
 
     async loadRun(id, poll = false) {
@@ -341,7 +414,7 @@
 
     async runAction(button, path, body) {
       if (this.actionPending) return;
-      this.actionPending = true;
+      this.actionPending = "run";
       button.disabled = true;
       ++this.detailVersion;
       this.app.setError("");
@@ -382,8 +455,14 @@
       const entry = this.history.runs.find((item) => item.id === run.id);
       if (!entry || entry.finished === run.finished) return;
       entry.finished = run.finished;
-      const label = this.el.HistoryRuns.querySelector(`[data-test-run="${CSS.escape(run.id)}"] small`);
-      if (label) label.textContent = `${UI.dateTime(run.created_at)} · ${run.finished}/${run.total} 张已处理`;
+      const button = this.el.HistoryRuns.querySelector(`[data-test-run="${CSS.escape(run.id)}"]`);
+      button.querySelector("small").textContent = `${UI.dateTime(run.created_at)} · ${run.finished}/${run.total} 张已处理`;
+      if (entry.active === run.active) return;
+      entry.active = run.active;
+      const box = button.parentElement.querySelector("input");
+      box.disabled = run.active;
+      box.parentElement.title = run.active ? "批次结束后可删除" : "选择批次";
+      this.updateSelection();
     }
 
     showRun(run) {

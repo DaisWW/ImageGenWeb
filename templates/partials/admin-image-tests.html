@@ -64,7 +64,11 @@
   <div data-test-pane="history" hidden>
     <p id="imageTestHistoryRetention" class="image-test-retention subline"></p>
     <div class="image-test-history">
-      <aside class="image-test-panel image-test-history-list" aria-label="测评批次">
+      <aside class="image-test-panel image-test-history-list" id="imageTestHistoryList" aria-label="测评批次">
+        <div class="image-test-actions image-test-history-actions">
+          <label class="check-line"><input type="checkbox" id="imageTestHistoryAll" disabled>全选本页</label>
+          <button class="button danger small" type="button" id="imageTestDeleteRuns" disabled>删除所选</button>
+        </div>
         <div id="imageTestHistoryRuns"></div>
         <div class="log-pagination">
           <span id="imageTestHistoryTotal"></span>

@@ -239,6 +239,22 @@
   padding: 10px;
 }
 
+.image-test-history-actions {
+  justify-content: space-between;
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.image-test-history-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.image-test-history-row label {
+  padding-right: 6px;
+}
+
 .image-test-history-entry {
   display: block;
   width: 100%;

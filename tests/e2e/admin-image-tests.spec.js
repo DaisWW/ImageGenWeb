@@ -140,6 +140,75 @@ test("管理员保存题组后按题对比生图结果 @responsive", async ({ st
   expect(errors).toEqual([]);
 });
 
+test("测评历史只删除本页选中的已结束批次 @responsive", async ({ studioPage: page }) => {
+  const root = "/api/admin/image-tests/runs";
+  const deleted = [];
+  let failRefresh = false;
+  let runs = ["排队中", "批次甲", "批次乙", "末页甲", "末页乙"].map((name, index) => ({
+    id: String(index).padStart(32, "0"), suite_name: name, created_at: "2026-11-25T00:00:00Z",
+    active: index === 0, finished: index ? 1 : 0, total: 1, estimated_rmb: "0.2500",
+    counts: index ? { canceled: 1 } : { queued: 1 }, questions: [], results: [],
+  }));
+  await page.route(`**${root}**`, (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() === "DELETE") {
+      const ids = route.request().postDataJSON().run_ids;
+      deleted.push(ids);
+      runs = runs.filter((run) => !ids.includes(run.id));
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (url.pathname !== root) {
+      const run = runs.find((row) => url.pathname === `${root}/${row.id}`);
+      return route.fulfill({ json: { run } });
+    }
+    if (failRefresh) return route.fulfill({ status: 503, json: { error: "刷新失败" } });
+    const offset = Number(url.searchParams.get("offset"));
+    return route.fulfill({ json: { runs: runs.slice(offset, offset + 3), total: runs.length, limit: 3 } });
+  });
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "生图测评", exact: true }).click();
+  await page.getByRole("button", { name: "历史记录", exact: true }).click();
+  const list = page.getByRole("complementary", { name: "测评批次" });
+  const all = list.getByLabel("全选本页");
+  const remove = list.getByRole("button", { name: "删除所选" });
+  const active = list.getByLabel("选择批次 排队中");
+  await expect(active).toBeDisabled();
+  await expect(remove).toBeDisabled();
+  await list.getByLabel("选择批次 批次甲").check();
+  await list.getByRole("button", { name: "批次乙" }).click();
+  await expect(page.locator("#imageTestRunTitle")).toHaveText("批次乙");
+  await expect(all).toHaveJSProperty("indeterminate", true);
+  await all.check();
+  await expect(active).not.toBeChecked();
+  await expect(remove).toHaveText("删除所选 (2)");
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await remove.click();
+  expect(deleted).toHaveLength(0);
+  await list.getByLabel("下一页批次").click();
+  await expect(list).toContainText("末页甲");
+  await expect(remove).toBeDisabled();
+  await all.check();
+  const lastPage = runs.slice(3).map((run) => run.id);
+  page.once("dialog", (dialog) => dialog.accept());
+  await remove.click();
+  await expect(list).toContainText("共 3 批");
+  await expect(list.getByLabel("上一页批次")).toBeDisabled();
+  await expect(page.locator("#imageTestRunTitle")).toHaveText("排队中");
+  expect(deleted).toEqual([lastPage]);
+  expect(await list.evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(await list.evaluate((el) => el.clientWidth));
+  await list.getByLabel("选择批次 批次甲").check();
+  await list.getByRole("button", { name: "批次甲" }).click();
+  await expect(page.locator("#imageTestRunTitle")).toHaveText("批次甲");
+  failRefresh = true;
+  page.once("dialog", (dialog) => dialog.accept());
+  await remove.click();
+  await expect(page.locator("#imageTestError")).toHaveText("刷新失败");
+  await expect(list).not.toContainText("批次甲");
+  await expect(list).toContainText("批次乙");
+  await expect(remove).toBeDisabled();
+  await expect(page.locator("#imageTestRun")).toBeHidden();
+});
+
 test("同名题组可以区分并单独删除 @responsive", async ({ studioPage: page }, info) => {
   const root = "/api/admin/image-tests";
   await page.goto("/admin");
